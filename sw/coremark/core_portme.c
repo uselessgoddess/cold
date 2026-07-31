@@ -53,23 +53,11 @@ secs_ret time_in_secs(CORE_TICKS ticks) { return (secs_ret)ticks; }
 void *portable_malloc(ee_size_t size) { return cold_malloc(size); }
 void portable_free(void *p) { (void)p; }
 
-static void put_uns(unsigned long v, unsigned base, int width, char pad) {
-  char buf[32];
-  int n = 0;
-  do {
-    unsigned d = (unsigned)(v % base);
-    buf[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
-    v /= base;
-  } while (v && n < (int)sizeof(buf));
-  for (int i = n; i < width; i++) cold_putchar(pad);
-  while (n--) cold_putchar(buf[n]);
-}
-
-// Enough printf for CoreMark and no more: it uses %d, %u, %lu, %s and %04x,
-// and a wider implementation would be code nobody in this repository calls.
+// CoreMark prints through this and nothing else; the formatting is libcold's,
+// which Dhrystone's port uses too. What is specific to CoreMark is the sniffing
+// below: the benchmark reports a wrong CRC by printing it and carrying on -- see
+// portable_fini for why that matters and what this flag does about it.
 int ee_printf(const char *fmt, ...) {
-  // CoreMark reports a wrong CRC by printing it and carrying on -- see
-  // portable_fini for why that matters and what this flag does about it.
   for (const char *p = fmt; *p; p++) {
     if ((p[0] == 'E' && p[1] == 'R' && p[2] == 'R' && p[3] == 'O' && p[4] == 'R') ||
         (p[0] == 'E' && p[1] == 'r' && p[2] == 'r' && p[3] == 'o' && p[4] == 'r')) {
@@ -80,53 +68,9 @@ int ee_printf(const char *fmt, ...) {
 
   va_list ap;
   va_start(ap, fmt);
-  for (const char *p = fmt; *p; p++) {
-    if (*p != '%') {
-      cold_putchar(*p);
-      continue;
-    }
-    p++;
-    char pad = ' ';
-    int width = 0;
-    if (*p == '0') {
-      pad = '0';
-      p++;
-    }
-    while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
-    // CoreMark writes %lu for its sizes; the length is irrelevant on a 32-bit
-    // target but the letter still has to be consumed.
-    int is_long = 0;
-    while (*p == 'l' || *p == 'h' || *p == 'z') {
-      is_long |= (*p == 'l');
-      p++;
-    }
-    switch (*p) {
-      case 'd': {
-        long v = is_long ? va_arg(ap, long) : va_arg(ap, int);
-        if (v < 0) {
-          cold_putchar('-');
-          v = -v;
-        }
-        put_uns((unsigned long)v, 10, width, pad);
-        break;
-      }
-      case 'u': put_uns(is_long ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 10, width, pad); break;
-      case 'x': put_uns(is_long ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 16, width, pad); break;
-      case 'c': cold_putchar(va_arg(ap, int)); break;
-      case 's': cold_puts(va_arg(ap, const char *)); break;
-      case '%': cold_putchar('%'); break;
-      // An unknown conversion means this port is out of date with the
-      // benchmark, and silently printing nothing would hide it.
-      default:
-        cold_puts("<%");
-        cold_putchar(*p ? *p : '?');
-        cold_puts(" unsupported>");
-        break;
-    }
-    if (!*p) break;
-  }
+  int n = cold_vprintf(fmt, ap);
   va_end(ap);
-  return 0;
+  return n;
 }
 
 void portable_init(core_portable *p, int *argc, char *argv[]) {

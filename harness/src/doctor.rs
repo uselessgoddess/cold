@@ -195,7 +195,7 @@ pub fn run(root: &Path, cfg: &Config) -> bool {
         );
     } else {
         println!(
-            "  {:<8} {:<18} {:<24} run by `cold test` alongside sw/tests",
+            "  {:<8} {:<18} {:<24} run by `cold test`; it brings Dhrystone too",
             "ok",
             "riscv-tests",
             format!("{} tests", rvt.len())

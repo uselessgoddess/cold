@@ -42,6 +42,99 @@ void cold_report(const char *name, uint32_t cycles, uint32_t instret) {
   cold_putchar('\n');
 }
 
+// ---------------------------------------------------------------------------
+// Just enough printf. It exists for the benchmarks that came from outside --
+// CoreMark and Dhrystone both print their results and their self-checks
+// through one -- and it is deliberately small: %d %u %x %c %s %%, a width, a
+// zero pad, and the length letters consumed and ignored, because on a 32-bit
+// target `long` and `int` are the same thing. Anything else prints a marker
+// rather than nothing, since a conversion this does not know about means the
+// caller is expecting output that is silently missing.
+// ---------------------------------------------------------------------------
+static int put_uns(uint32_t v, uint32_t base, int width, char pad) {
+  char buf[32];
+  int  n = 0, out = 0;
+  do {
+    uint32_t d = v % base;
+    buf[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    v /= base;
+  } while (v && n < (int)sizeof(buf));
+  for (int i = n; i < width; i++, out++) cold_putchar(pad);
+  while (n--) {
+    cold_putchar(buf[n]);
+    out++;
+  }
+  return out;
+}
+
+int cold_vprintf(const char *fmt, va_list ap) {
+  int out = 0;
+  for (const char *p = fmt; *p; p++) {
+    if (*p != '%') {
+      cold_putchar(*p);
+      out++;
+      continue;
+    }
+    p++;
+    char pad = ' ';
+    int  width = 0;
+    if (*p == '0') {
+      pad = '0';
+      p++;
+    }
+    while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+    while (*p == 'l' || *p == 'h' || *p == 'z') p++;
+    switch (*p) {
+      case 'd': {
+        int32_t v = va_arg(ap, int32_t);
+        if (v < 0) {
+          cold_putchar('-');
+          out++;
+          out += put_uns((uint32_t)(-(int64_t)v), 10, width, pad);
+        } else {
+          out += put_uns((uint32_t)v, 10, width, pad);
+        }
+        break;
+      }
+      case 'i': out += put_uns((uint32_t)va_arg(ap, int32_t), 10, width, pad); break;
+      case 'u': out += put_uns(va_arg(ap, uint32_t), 10, width, pad); break;
+      case 'x':
+      case 'p': out += put_uns(va_arg(ap, uint32_t), 16, width, pad); break;
+      case 'c':
+        cold_putchar(va_arg(ap, int));
+        out++;
+        break;
+      case 's': {
+        const char *s = va_arg(ap, const char *);
+        while (*s) {
+          cold_putchar(*s++);
+          out++;
+        }
+        break;
+      }
+      case '%':
+        cold_putchar('%');
+        out++;
+        break;
+      default:
+        cold_puts("<%");
+        cold_putchar(*p ? *p : '?');
+        cold_puts(" unsupported>");
+        break;
+    }
+    if (!*p) break;
+  }
+  return out;
+}
+
+int cold_printf(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int n = cold_vprintf(fmt, ap);
+  va_end(ap);
+  return n;
+}
+
 static const char *cause_name(uint32_t cause) {
   switch (cause) {
     case 0:  return "instruction address misaligned";

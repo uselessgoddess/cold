@@ -288,6 +288,7 @@ fn suite_programs(root: &Path, suite: &str) -> Result<Vec<sw::Program>, String> 
     }
     if suite == "bench" {
         progs.extend(sw::coremark(root).map_err(|e| format!("{}: {e}", sw::COREMARK))?);
+        progs.extend(sw::dhrystone(root).map_err(|e| format!("{}: {e}", sw::DHRYSTONE))?);
     }
     Ok(progs)
 }

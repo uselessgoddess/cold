@@ -4,6 +4,7 @@
 // region of interest are three stores to the simulator's MMIO device.
 #pragma once
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -45,6 +46,12 @@ void cold_put_dec(int32_t v);
 void cold_put_udec(uint32_t v);
 void cold_put_hex(uint32_t v);
 void cold_report(const char *name, uint32_t cycles, uint32_t instret);
+
+// %d %i %u %x %c %s %% with an optional width and zero pad, and nothing else.
+// Programs written for this repository should prefer the calls above; this is
+// here for the benchmarks that arrived from elsewhere already printing.
+int cold_printf(const char *fmt, ...);
+int cold_vprintf(const char *fmt, va_list ap);
 
 // Called from the trap vector. Prints the cause and stops with exit code 70.
 __attribute__((noreturn)) void cold_trap(uint32_t cause, uint32_t epc, uint32_t tval);

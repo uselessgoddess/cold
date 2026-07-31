@@ -24,6 +24,9 @@ pub struct Program {
     /// code. `None` means sw/common/link.ld plus crt0 and libcold, which is
     /// every program we write ourselves.
     pub link_script: Option<PathBuf>,
+    /// Compiler flags this program needs and the others must not have. Code we
+    /// wrote never sets these; code from 1984 does.
+    pub cflags: Vec<String>,
 }
 
 /// riscv-tests is not ours and is not in the repository; sw/fetch-riscv-tests.sh
@@ -66,6 +69,7 @@ pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
                 includes: vec![path.clone()],
                 sources,
                 link_script: None,
+                cflags: Vec::new(),
             });
         } else if is_source(&path) {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -76,6 +80,7 @@ pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
                 sources: vec![path],
                 includes: vec![],
                 link_script: None,
+                cflags: Vec::new(),
             });
         }
     }
@@ -122,6 +127,7 @@ pub fn riscv_tests(root: &Path) -> std::io::Result<Vec<Program>> {
                 sources: vec![src],
                 includes: includes.clone(),
                 link_script: Some(script.clone()),
+                cflags: Vec::new(),
             });
         }
     }
@@ -161,6 +167,58 @@ pub fn coremark(root: &Path) -> std::io::Result<Vec<Program>> {
         sources,
         includes: vec![port, base],
         link_script: None,
+        cflags: Vec::new(),
+    }])
+}
+
+/// The other name that turns up in every core's datasheet.
+pub const DHRYSTONE: &str = "dhrystone";
+
+/// Dhrystone, if riscv-tests is here -- their copy of it is where these
+/// sources come from, so `sw/fetch-riscv-tests.sh` fetches this too.
+///
+/// The port is sw/dhrystone, and it is mostly headers: the benchmark asks for
+/// stdio.h, string.h and alloca.h, which on a machine with no libc have to
+/// come from somewhere. Putting the port directory first on the include path
+/// also shadows riscv-tests' benchmarks/common/util.h, whose setStats talks to
+/// a host we do not have.
+pub fn dhrystone(root: &Path) -> std::io::Result<Vec<Program>> {
+    let base = riscv_tests_dir(root).join("benchmarks").join(DHRYSTONE);
+    let port = root.join("sw").join(DHRYSTONE);
+    let mut sources = vec![port.join("dhry_portme.c")];
+    for f in ["dhrystone_main.c", "dhrystone.c"] {
+        let p = base.join(f);
+        if !p.is_file() {
+            return Ok(Vec::new());
+        }
+        sources.push(p);
+    }
+    Ok(vec![Program {
+        name: DHRYSTONE.to_string(),
+        suite: "bench".to_string(),
+        // Dhrystone divides -- `Int_1_Loc = Int_2_Loc / Int_3_Loc` is in the
+        // timed loop -- but it runs on a core without the M extension too,
+        // through libcold's software divide, which is the comparison worth
+        // being able to make.
+        needs_muldiv: false,
+        sources,
+        includes: vec![port, base],
+        link_script: None,
+        // Dhrystone is written in the C of 1984: functions without prototypes,
+        // parameters declared between the parenthesis and the brace, and an
+        // omitted return type meaning int. A compiler from 2024 rejects all
+        // three by default. Nothing here may modernise the sources -- a
+        // rewritten Dhrystone is not Dhrystone -- so the compiler is asked to
+        // accept them, for this program only.
+        cflags: [
+            "-Wno-implicit-int",
+            "-Wno-implicit-function-declaration",
+            "-Wno-deprecated-non-prototype",
+            "-Wno-unknown-pragmas",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
     }])
 }
 
@@ -253,7 +311,13 @@ impl<'a> SwBuilder<'a> {
         v
     }
 
-    fn compile(&self, src: &Path, obj: &Path, extra_inc: &[PathBuf]) -> Result<(), String> {
+    fn compile(
+        &self,
+        src: &Path,
+        obj: &Path,
+        extra_inc: &[PathBuf],
+        extra_flags: &[String],
+    ) -> Result<(), String> {
         if self.fresh(obj, &[src]) {
             return Ok(());
         }
@@ -265,6 +329,7 @@ impl<'a> SwBuilder<'a> {
         for inc in extra_inc {
             cmd.arg(format!("-I{}", inc.display()));
         }
+        cmd.args(extra_flags);
         cmd.arg("-c").arg(src).arg("-o").arg(obj);
         run(cmd, self.verbose)
     }
@@ -291,7 +356,7 @@ impl<'a> SwBuilder<'a> {
         let mut objs = Vec::new();
         for (src, obj) in [("crt0.S", "crt0.o"), ("libcold.c", "libcold.o")] {
             let o = out.join(obj);
-            self.compile(&common.join(src), &o, &[])?;
+            self.compile(&common.join(src), &o, &[], &[])?;
             objs.push(o);
         }
         Ok(objs)
@@ -311,7 +376,7 @@ impl<'a> SwBuilder<'a> {
         for src in &prog.sources {
             let stem = src.file_name().unwrap().to_string_lossy();
             let obj = out.join(&prog.name).join(format!("{stem}.o"));
-            self.compile(src, &obj, &includes)?;
+            self.compile(src, &obj, &includes, &prog.cflags)?;
             objs.push(obj);
         }
 
