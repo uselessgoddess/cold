@@ -1,0 +1,16 @@
+# Everything the harness produces lands under build/ and nothing else, so that
+# `rm -rf build` is always a complete clean.
+/build/
+
+# Fetched third-party sources (riscv-tests, CoreMark, Embench).
+/third_party/
+
+# Standard cell libraries are megabytes of someone else's file; synth/fetch-liberty.sh
+# puts them here and `cold synth` picks up whatever it finds.
+/synth/lib/
+
+# Rust
+/harness/target/
+
+# Downloaded CI logs, kept locally while debugging a red run.
+/ci-logs/

@@ -1,0 +1,4 @@
+# Wide enough that a table row or a Command builder stays on one line, which is
+# how this code reads best, and small-heuristics=Max so rustfmt agrees.
+max_width = 100
+use_small_heuristics = "Max"
