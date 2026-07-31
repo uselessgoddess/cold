@@ -286,6 +286,9 @@ fn suite_programs(root: &Path, suite: &str) -> Result<Vec<sw::Program>, String> 
     if suite == "tests" {
         progs.extend(sw::riscv_tests(root).map_err(|e| format!("{}: {e}", sw::RISCV_TESTS))?);
     }
+    if suite == "bench" {
+        progs.extend(sw::coremark(root).map_err(|e| format!("{}: {e}", sw::COREMARK))?);
+    }
     Ok(progs)
 }
 
@@ -617,6 +620,9 @@ fn run_bench(
     t.print();
     if !memory.is_empty() {
         println!("\n{memory}");
+    }
+    if sw::coremark(root).map(|p| p.is_empty()).unwrap_or(true) {
+        println!("coremark is not here; ./sw/fetch-coremark.sh adds it.");
     }
     println!("{MODEL_FOOTNOTE}\n");
     Ok(ok)

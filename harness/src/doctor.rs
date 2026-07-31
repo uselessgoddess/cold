@@ -202,6 +202,19 @@ pub fn run(root: &Path, cfg: &Config) -> bool {
         );
     }
 
+    // Same again for the one benchmark in here that came from outside.
+    if crate::sw::coremark(root).unwrap_or_default().is_empty() {
+        println!(
+            "  {:<8} {:<18} {:<24} sw/fetch-coremark.sh adds the benchmark everyone quotes",
+            "absent", "coremark", "-"
+        );
+    } else {
+        println!(
+            "  {:<8} {:<18} {:<24} run by `cold bench` alongside sw/bench",
+            "ok", "coremark", "2K performance run"
+        );
+    }
+
     // Optional, and never a failure: the harness reports area either way, in
     // different units. Worth saying which, since the number moves when it changes.
     match crate::synth::liberty(root) {

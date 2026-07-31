@@ -128,6 +128,42 @@ pub fn riscv_tests(root: &Path) -> std::io::Result<Vec<Program>> {
     Ok(out)
 }
 
+/// The name of the port directory, of the third_party directory and of the
+/// program, all deliberately the same.
+pub const COREMARK: &str = "coremark";
+
+/// CoreMark, if someone fetched it.
+///
+/// EEMBC's sources are used untouched; everything platform-specific is in
+/// sw/coremark, which is what the run rules require and what makes the cycle
+/// count comparable to anyone else's. Returns one program or none.
+pub fn coremark(root: &Path) -> std::io::Result<Vec<Program>> {
+    let base = root.join("third_party").join(COREMARK);
+    let port = root.join("sw").join(COREMARK);
+    let mut sources = vec![port.join("core_portme.c")];
+    // The five files of the benchmark proper. Named rather than globbed: the
+    // repository also holds a dozen ports of its own, and picking them up
+    // would give the program two definitions of every one of these functions.
+    for f in ["core_main.c", "core_list_join.c", "core_matrix.c", "core_state.c", "core_util.c"] {
+        let p = base.join(f);
+        if !p.is_file() {
+            return Ok(Vec::new());
+        }
+        sources.push(p);
+    }
+    Ok(vec![Program {
+        name: COREMARK.to_string(),
+        // It is a benchmark, so it belongs to the suite `cold bench` and
+        // `cold compare` run; it validates its own CRCs on the way through,
+        // which is more than most benchmarks do.
+        suite: "bench".to_string(),
+        needs_muldiv: false,
+        sources,
+        includes: vec![port, base],
+        link_script: None,
+    }])
+}
+
 fn is_source(p: &Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()), Some("c") | Some("S"))
 }
