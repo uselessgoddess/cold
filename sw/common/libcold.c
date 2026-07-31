@@ -278,6 +278,20 @@ int32_t __mulsi3(uint32_t a, uint32_t b) {
   }
   return (int32_t)r;
 }
+
+// A 64-bit multiply on a 32-bit machine is a compiler-rt call on any core; with
+// the M extension clang expands it inline from mul and mulhu, and without one
+// it asks for this. Shift and add, like the above -- the two low words are the
+// only place a carry can come from, and it is already in the accumulator.
+uint64_t __muldi3(uint64_t a, uint64_t b) {
+  uint64_t r = 0;
+  while (b) {
+    if (b & 1u) r += a;
+    a <<= 1;
+    b >>= 1;
+  }
+  return r;
+}
 #endif
 
 #ifndef __riscv_div
