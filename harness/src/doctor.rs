@@ -185,6 +185,23 @@ pub fn run(root: &Path, cfg: &Config) -> bool {
         }
     }
 
+    // Also optional, also never a failure, and also worth saying: without it
+    // `cold test` only runs the tests we wrote for ourselves.
+    let rvt = crate::sw::riscv_tests(root).unwrap_or_default();
+    if rvt.is_empty() {
+        println!(
+            "  {:<8} {:<18} {:<24} sw/fetch-riscv-tests.sh adds the official suite",
+            "absent", "riscv-tests", "-"
+        );
+    } else {
+        println!(
+            "  {:<8} {:<18} {:<24} run by `cold test` alongside sw/tests",
+            "ok",
+            "riscv-tests",
+            format!("{} tests", rvt.len())
+        );
+    }
+
     // Optional, and never a failure: the harness reports area either way, in
     // different units. Worth saying which, since the number moves when it changes.
     match crate::synth::liberty(root) {

@@ -84,6 +84,15 @@ pub struct Core {
     #[serde(default)]
     pub description: String,
     pub dir: String,
+    /// Tests this core is known not to pass, and why, as `name = "reason"`.
+    ///
+    /// The RISC-V spec lets an implementation trap on a misaligned access, so
+    /// a test that insists on one is not a bug in the core -- but it is not a
+    /// pass either, and quietly dropping it from the list would be the kind of
+    /// lie a harness exists to prevent. Declaring it here makes the omission
+    /// something you have to write down and something the table then prints.
+    #[serde(default)]
+    pub cannot: BTreeMap<String, String>,
     #[serde(default, rename = "variant")]
     pub variants: Vec<Variant>,
 }

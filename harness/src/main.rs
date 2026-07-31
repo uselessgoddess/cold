@@ -23,6 +23,7 @@ mod toolchain;
 
 use config::{Config, Core, Variant};
 use report::{num, ratio, si_energy, si_time, Table, MODEL_FOOTNOTE};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
@@ -272,6 +273,20 @@ struct Built {
     programs: Vec<(sw::Program, PathBuf)>,
     /// Programs this ISA cannot even assemble, kept so the table can say so.
     skipped: Vec<sw::Program>,
+    /// Programs the core declares it cannot pass, with the reason it gives.
+    cannot: Vec<(sw::Program, String)>,
+}
+
+/// Every program of a suite, which for `tests` also means riscv-tests when it
+/// has been fetched. Keeping them under one suite name is deliberate: "run all
+/// tests" should be one command, and a core that passes ours and fails the
+/// official ones has not passed.
+fn suite_programs(root: &Path, suite: &str) -> Result<Vec<sw::Program>, String> {
+    let mut progs = sw::discover(root, suite).map_err(|e| format!("sw/{suite}: {e}"))?;
+    if suite == "tests" {
+        progs.extend(sw::riscv_tests(root).map_err(|e| format!("{}: {e}", sw::RISCV_TESTS))?);
+    }
+    Ok(progs)
 }
 
 /// Build every program in a suite for one ISA.
@@ -286,24 +301,28 @@ fn build_sw(
     isa: &str,
     args: &Args,
     filter: &[String],
+    cannot: &BTreeMap<String, String>,
 ) -> Result<Built, String> {
     let builder =
         sw::SwBuilder::new(tc, root, isa, args.opt.as_deref().unwrap_or("O2"), args.verbose);
     let has_m = isa.contains('m');
-    let mut programs = Vec::new();
-    let mut skipped = Vec::new();
-    for prog in sw::discover(root, suite).map_err(|e| format!("sw/{suite}: {e}"))? {
+    let mut built = Built { programs: Vec::new(), skipped: Vec::new(), cannot: Vec::new() };
+    for prog in suite_programs(root, suite)? {
         if !filter.is_empty() && !filter.iter().any(|f| f == &prog.name) {
             continue;
         }
         if prog.needs_muldiv && !has_m {
-            skipped.push(prog);
+            built.skipped.push(prog);
+            continue;
+        }
+        if let Some(why) = cannot.get(&prog.name) {
+            built.cannot.push((prog, why.clone()));
             continue;
         }
         let elf = builder.build(&prog)?;
-        programs.push((prog, elf));
+        built.programs.push((prog, elf));
     }
-    Ok(Built { programs, skipped })
+    Ok(built)
 }
 
 fn cmd_build(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
@@ -315,7 +334,10 @@ fn cmd_build(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
     isas.dedup();
     for isa in &isas {
         for suite in ["tests", "bench"] {
-            let built = build_sw(&tc, root, suite, isa, args, &args.positional)?;
+            // No core here, only an ISA, so nothing is declared unpassable:
+            // `cold build` compiles everything and leaves the judging to
+            // `cold test`.
+            let built = build_sw(&tc, root, suite, isa, args, &args.positional, &BTreeMap::new())?;
             if !built.programs.is_empty() {
                 println!("sw  {isa:<6} {suite:<6} {} programs", built.programs.len());
             }
@@ -359,7 +381,7 @@ fn cmd_run_suite(root: &Path, cfg: &Config, args: &Args, suite: &str) -> Result<
     let mut any = false;
 
     for (core, variant) in &picks {
-        let built = build_sw(&tc, root, suite, &variant.isa, args, &args.positional)?;
+        let built = build_sw(&tc, root, suite, &variant.isa, args, &args.positional, &core.cannot)?;
         if built.programs.is_empty() {
             continue;
         }
@@ -455,10 +477,24 @@ fn run_tests(
             "-".into(),
         ]);
     }
+    // Also not a failure, and this one is a judgement call the core made in
+    // cores.toml rather than something the ISA settles. The reason is printed
+    // under the table, where there is room for a sentence.
+    for (prog, _) in &built.cannot {
+        t.row(&[
+            prog.name.clone(),
+            "skip (declared)".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+            "-".into(),
+        ]);
+    }
 
+    let mut passed = 0usize;
     for (prog, elf) in &built.programs {
         let mut o = run_options(cfg, args);
-        o.json = Some(json_path(root, args, &core.name, &variant.name, "tests", &prog.name));
+        o.json = Some(json_path(root, args, &core.name, &variant.name, &prog.suite, &prog.name));
         let r = sim::run(bin, elf, &core.name, &variant.name, &o, args.verbose)?;
         if r.status != 0 {
             ok = false;
@@ -466,6 +502,7 @@ fn run_tests(
         match &r.report {
             Some(rep) => {
                 let c = &rep.total;
+                passed += usize::from(rep.status == "pass");
                 t.row(&[
                     prog.name.clone(),
                     verdict(rep),
@@ -492,6 +529,14 @@ fn run_tests(
         }
     }
     t.print();
+
+    println!("\n{passed}/{} passed", built.programs.len());
+    for (prog, why) in &built.cannot {
+        println!("{} declares it cannot pass {}: {why}", core.name, prog.name);
+    }
+    if sw::riscv_tests(root).map(|p| p.is_empty()).unwrap_or(true) {
+        println!("riscv-tests is not here; ./sw/fetch-riscv-tests.sh adds the official suite.");
+    }
     println!();
     Ok(ok)
 }
@@ -728,7 +773,7 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
 
     for (core, variant) in &picks {
         let bin = sb.build(core, variant)?;
-        let built = build_sw(&tc, root, "bench", &variant.isa, &args2, &[])?;
+        let built = build_sw(&tc, root, "bench", &variant.isa, &args2, &[], &core.cannot)?;
         if built.programs.is_empty() {
             return Err("no benchmarks in sw/bench".into());
         }

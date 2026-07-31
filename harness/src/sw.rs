@@ -20,6 +20,19 @@ pub struct Program {
     pub includes: Vec<PathBuf>,
     /// Programs that use `mul` explicitly cannot run on a core without M.
     pub needs_muldiv: bool,
+    /// A foreign suite that brings its own linker script and its own startup
+    /// code. `None` means sw/common/link.ld plus crt0 and libcold, which is
+    /// every program we write ourselves.
+    pub link_script: Option<PathBuf>,
+}
+
+/// riscv-tests is not ours and is not in the repository; sw/fetch-riscv-tests.sh
+/// puts it here. The name is also the suite name, so its ELFs and reports land
+/// in their own directory rather than mixed in with sw/tests.
+pub const RISCV_TESTS: &str = "riscv-tests";
+
+pub fn riscv_tests_dir(root: &Path) -> PathBuf {
+    root.join("third_party").join(RISCV_TESTS)
 }
 
 /// Find the programs in one suite directory. A program is either a single
@@ -52,6 +65,7 @@ pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
                 suite: suite.to_string(),
                 includes: vec![path.clone()],
                 sources,
+                link_script: None,
             });
         } else if is_source(&path) {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -61,6 +75,53 @@ pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
                 suite: suite.to_string(),
                 sources: vec![path],
                 includes: vec![],
+                link_script: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The official RISC-V instruction tests, if someone fetched them.
+///
+/// Every test is one assembly file that ends by writing a verdict to `tohost`,
+/// which the testbench already understands, so there is nothing to translate:
+/// the suite is compiled with its own macros and its own linker script and run
+/// like anything else. An absent third_party/riscv-tests is not an error --
+/// the harness has to work in a fresh clone -- so this returns no programs and
+/// `cold test` says where they went.
+pub fn riscv_tests(root: &Path) -> std::io::Result<Vec<Program>> {
+    let base = riscv_tests_dir(root);
+    let env = base.join("env");
+    let script = env.join("p/link.ld");
+    let mut out = Vec::new();
+    if !script.is_file() {
+        return Ok(out);
+    }
+    // p/ is the "physical memory, machine mode" environment: no virtual memory,
+    // no supervisor, which is exactly what cold implements. Its riscv_test.h
+    // decides what RVTEST_RV32U expands to, and the macros directory holds the
+    // TEST_* checks the bodies are written in.
+    let includes = vec![base.join("isa/macros/scalar"), env.join("p"), env];
+
+    for set in ["rv32ui", "rv32um"] {
+        let dir = base.join("isa").join(set);
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut sources: Vec<PathBuf> =
+            entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_source(p)).collect();
+        sources.sort();
+        for src in sources {
+            let stem = src.file_stem().unwrap().to_string_lossy().into_owned();
+            out.push(Program {
+                name: format!("{set}-p-{stem}"),
+                suite: RISCV_TESTS.to_string(),
+                // Everything under rv32um is the M extension by definition, and
+                // the sw/ heuristic would miss it: these files write `mul`
+                // through a macro, never as the first word of a line.
+                needs_muldiv: set == "rv32um",
+                sources: vec![src],
+                includes: includes.clone(),
+                link_script: Some(script.clone()),
             });
         }
     }
@@ -113,8 +174,17 @@ impl<'a> SwBuilder<'a> {
         }
     }
 
-    fn fresh(&self, target: &Path) -> bool {
+    /// `inputs` are the files the stamp cannot see: a foreign suite lives
+    /// outside sw/, so re-fetching riscv-tests would otherwise leave every
+    /// object it produced looking up to date.
+    fn fresh(&self, target: &Path, inputs: &[&Path]) -> bool {
         let Ok(t) = target.metadata().and_then(|m| m.modified()) else { return false };
+        for i in inputs {
+            match i.metadata().and_then(|m| m.modified()) {
+                Ok(m) if m > t => return false,
+                _ => {}
+            }
+        }
         match self.stamp {
             Some(s) => s <= t,
             None => true,
@@ -148,7 +218,7 @@ impl<'a> SwBuilder<'a> {
     }
 
     fn compile(&self, src: &Path, obj: &Path, extra_inc: &[PathBuf]) -> Result<(), String> {
-        if self.fresh(obj) {
+        if self.fresh(obj, &[src]) {
             return Ok(());
         }
         if let Some(parent) = obj.parent() {
@@ -163,14 +233,15 @@ impl<'a> SwBuilder<'a> {
         run(cmd, self.verbose)
     }
 
-    fn link(&self, objs: &[PathBuf], elf: &Path) -> Result<(), String> {
-        if self.fresh(elf) {
+    fn link(&self, objs: &[PathBuf], elf: &Path, script: &Path) -> Result<(), String> {
+        let mut inputs: Vec<&Path> = objs.iter().map(|p| p.as_path()).collect();
+        inputs.push(script);
+        if self.fresh(elf, &inputs) {
             return Ok(());
         }
-        let script = self.root.join("sw/common/link.ld");
         let mut cmd = Command::new(&self.tc.ld);
         cmd.args(["-m", "elf32lriscv", "--no-relax", "-T"])
-            .arg(&script)
+            .arg(script)
             .arg("-o")
             .arg(elf)
             .args(objs);
@@ -192,7 +263,12 @@ impl<'a> SwBuilder<'a> {
 
     pub fn build(&self, prog: &Program) -> Result<PathBuf, String> {
         let out = self.out_dir().join(&prog.suite);
-        let mut objs = self.runtime()?;
+        // A program that brings its own linker script brings its own reset
+        // vector too; linking our crt0 next to it would give the image two.
+        let mut objs = match &prog.link_script {
+            Some(_) => Vec::new(),
+            None => self.runtime()?,
+        };
         let mut includes = prog.includes.clone();
         includes.push(self.root.join("sw").join(&prog.suite));
 
@@ -205,7 +281,9 @@ impl<'a> SwBuilder<'a> {
 
         let elf = out.join(format!("{}.elf", prog.name));
         std::fs::create_dir_all(elf.parent().unwrap()).map_err(|e| e.to_string())?;
-        self.link(&objs, &elf)?;
+        let script =
+            prog.link_script.clone().unwrap_or_else(|| self.root.join("sw/common/link.ld"));
+        self.link(&objs, &elf, &script)?;
         Ok(elf)
     }
 }

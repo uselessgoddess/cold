@@ -104,6 +104,11 @@ name        = "frost"
 description = "five-stage in-order RV32IM_Zicsr, the baseline to beat"
 dir         = "rtl/core/frost"
 
+  # Tests this core does not claim to pass. `cold test` prints the name and the
+  # reason instead of running it, so an omission stays visible.
+  [core.cannot]
+  "rv32ui-p-ma_data" = "frost traps on a misaligned load or store, which the spec permits; the test requires hardware that completes them"
+
   [[core.variant]]
   name        = "base"
   description = "the default configuration"
