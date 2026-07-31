@@ -9,7 +9,6 @@ name: ci
 
 on:
   push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -20,9 +19,16 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Every branch is built, so a pull request opened from this repository would
+# otherwise run everything twice. A pull request from a fork produces no push
+# event here, which is the case the `pull_request` trigger exists for -- hence
+# the condition on both jobs rather than a narrower trigger.
 jobs:
   harness:
     name: harness (fmt, clippy, tests)
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +51,9 @@ jobs:
 
   rtl:
     name: rtl (doctor, tests, bench, synth)
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
