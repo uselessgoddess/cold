@@ -1,0 +1,112 @@
+# CI -- the same commands a person runs before pushing, on a machine that has
+# never seen this repository.
+#
+# Two jobs on purpose. `harness` needs nothing but cargo and answers "is the
+# tool sound" in under a minute; `rtl` installs a toolchain and answers "does
+# the core still obey the ISA, and does it still synthesise". A red `harness`
+# and a green `rtl` mean something different from the other way around.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  harness:
+    name: harness (fmt, clippy, tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust toolchain
+        run: rustup component add rustfmt clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            harness/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('harness/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - run: cargo fmt --manifest-path harness/Cargo.toml --check
+      - run: cargo clippy --manifest-path harness/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path harness/Cargo.toml
+
+  rtl:
+    name: rtl (doctor, tests, bench, synth)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # clang and lld are the RISC-V cross compiler -- upstream clang is a
+      # cross compiler for every target it knows, so there is no gcc to build
+      # and no toolchain to download. verilator runs the design, yosys prices it.
+      - name: tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 verilator yosys
+          echo "COLD_CC=clang-18"  >> "$GITHUB_ENV"
+          echo "COLD_LD=ld.lld-18" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            harness/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('harness/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # The official ISA suite is pinned to a revision, so it is cached by that
+      # revision: a hit means git is never contacted at all.
+      - uses: actions/cache@v4
+        with:
+          path: third_party/riscv-tests
+          key: riscv-tests-${{ hashFiles('sw/fetch-riscv-tests.sh') }}
+
+      - name: fetch riscv-tests
+        run: ./sw/fetch-riscv-tests.sh
+
+      # Everything below is exactly what docs/adding-a-core.md tells a person
+      # to run before pushing.
+      - name: doctor
+        run: ./cold doctor
+
+      # Every variant, because a parameter that breaks the ISA is the failure
+      # mode this repository exists to catch early.
+      - name: tests
+        run: ./cold test -V all
+
+      - name: bench
+        run: ./cold bench
+
+      - name: synth
+        run: ./cold synth -V base,slowmd,nomuldiv
+
+      # The table the whole harness is for; also the only step that exercises
+      # the models end to end, and the rv32i software build.
+      - name: compare
+        run: ./cold compare base slowmd nomuldiv --events
+
+      - name: upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            build/report/**/*.json
+            build/synth/**/*.json
+          if-no-files-found: ignore
+          retention-days: 7
