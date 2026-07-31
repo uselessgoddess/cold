@@ -60,6 +60,8 @@ options:
       --vcd FILE           write a waveform (implies --trace, `run` only)
       --commit-log FILE    write a retired-instruction log (`run` only)
       --json DIR           also write the raw JSON reports here
+      --events             also print the probe counters -- stalls, branches,
+                           mispredicts (bench, compare and run)
       --no-synth           skip the area/frequency/energy columns
   -f, --force              rebuild and re-synthesise even if nothing changed
   -v, --verbose            print every command
@@ -98,6 +100,7 @@ struct Args {
     vcd: Option<PathBuf>,
     commit_log: Option<PathBuf>,
     json_dir: Option<PathBuf>,
+    events: bool,
     no_synth: bool,
     force: bool,
     verbose: bool,
@@ -152,6 +155,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             "--commit-log" => a.commit_log = Some(PathBuf::from(next(&mut it, "--commit-log")?)),
             "--json" => a.json_dir = Some(PathBuf::from(next(&mut it, "--json")?)),
+            "--events" => a.events = true,
             "--no-synth" => a.no_synth = true,
             "-f" | "--force" => a.force = true,
             "-v" | "--verbose" => a.verbose = true,
@@ -581,6 +585,7 @@ fn run_bench(
     ]);
     let mut ok = true;
     let mut memory = String::new();
+    let mut counters: Vec<(String, sim::Counters)> = Vec::new();
 
     for (prog, elf) in &built.programs {
         let mut o = run_options(cfg, args);
@@ -599,6 +604,7 @@ fn run_bench(
                     rep.imem_latency, rep.dmem_latency
                 );
                 let c = rep.measured();
+                counters.push((prog.name.clone(), c.clone()));
                 let e = report::estimate(c, s, &cfg.energy);
                 t.row(&[
                     prog.name.clone(),
@@ -622,6 +628,9 @@ fn run_bench(
         }
     }
     t.print();
+    if args.events {
+        print_suite_events(root, "program", &counters);
+    }
     if !memory.is_empty() {
         println!("\n{memory}");
     }
@@ -633,6 +642,110 @@ fn run_bench(
     }
     println!("{MODEL_FOOTNOTE}\n");
     Ok(ok)
+}
+
+// ---------------------------------------------------------------------------
+// events
+//
+// The counters that answer the question a cycle count only raises. `cold
+// compare` says an idea cost 4% more cycles; these say the branch predictor
+// missed twice as often, which is the sentence an experiment is actually
+// looking for.
+// ---------------------------------------------------------------------------
+
+/// Two tables, because the two kinds of counter answer different questions: a
+/// stall is a number of cycles and reads as a share of the run, while a
+/// retired multiply is a number of instructions and reads per thousand of them.
+fn print_events(root: &Path, c: &sim::Counters, scope: &str) {
+    let table = sim::event_table(root);
+    if table.is_empty() {
+        return;
+    }
+    let pct = |v: u64, of: u64| {
+        if of == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}%", v as f64 * 100.0 / of as f64)
+        }
+    };
+    let per_k = |v: u64, of: u64| {
+        if of == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}", v as f64 * 1000.0 / of as f64)
+        }
+    };
+
+    println!("\nwhere the cycles went ({scope}, {} cycles)", num(c.cycles));
+    let mut t = Table::new(&["cycles lost to", "cycles", "share", "what it counts"]).left_align(3);
+    let mut accounted = 0;
+    for e in table.iter().filter(|e| e.is_cycle) {
+        accounted += c.event(&e.name);
+        t.row(&[
+            e.name.clone(),
+            num(c.event(&e.name)),
+            pct(c.event(&e.name), c.cycles),
+            e.help.clone(),
+        ]);
+    }
+    t.rule();
+    // Not a total: a cycle can be lost to two things at once, and the cycles
+    // that were not lost to anything are the ones that retired an instruction.
+    t.row(&[
+        "sum".to_string(),
+        num(accounted),
+        pct(accounted, c.cycles),
+        "one cycle can be lost to two things at once".to_string(),
+    ]);
+    t.print();
+
+    println!("\nwhat retired ({scope}, {} instructions)", num(c.instret));
+    let mut t = Table::new(&["event", "count", "per 1k insn", "what it counts"]).left_align(3);
+    for e in table.iter().filter(|e| !e.is_cycle) {
+        t.row(&[
+            e.name.clone(),
+            num(c.event(&e.name)),
+            per_k(c.event(&e.name), c.instret),
+            e.help.clone(),
+        ]);
+    }
+    t.print();
+    if c.event("branch") > 0 {
+        println!(
+            "\nbranches: {} taken, {} mispredicted ({} of them)",
+            pct(c.event("branch_taken"), c.event("branch")),
+            num(c.event("branch_miss")),
+            pct(c.event("branch_miss"), c.event("branch")),
+        );
+    }
+}
+
+/// The same counters across a suite: one row per program, one column per event
+/// that ever fired. Wide, and the only way to see that an idea helped four
+/// benchmarks and hurt six.
+fn print_suite_events(root: &Path, first_col: &str, rows: &[(String, sim::Counters)]) {
+    let table = sim::event_table(root);
+    if table.is_empty() || rows.is_empty() {
+        return;
+    }
+    // A column of zeroes says nothing and costs the width that a column with
+    // something in it needs.
+    let live: Vec<&sim::Event> =
+        table.iter().filter(|e| rows.iter().any(|(_, c)| c.event(&e.name) > 0)).collect();
+    let mut headers = vec![first_col.to_string(), "cycles".to_string(), "instret".to_string()];
+    headers.extend(live.iter().map(|e| e.name.clone()));
+    let mut t = Table::new(&headers.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    for (name, c) in rows {
+        let mut cells = vec![name.clone(), num(c.cycles), num(c.instret)];
+        cells.extend(live.iter().map(|e| num(c.event(&e.name))));
+        t.row(&cells);
+    }
+    println!("\nprobe counters:\n");
+    t.print();
+    let cycles: Vec<&str> = live.iter().filter(|e| e.is_cycle).map(|e| e.name.as_str()).collect();
+    if !cycles.is_empty() {
+        println!("\n{} are cycles lost; the rest are things that happened.", cycles.join(", "));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -782,6 +895,9 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
     // cannot run (an assembly test of the M extension on a core without one)
     // is dropped from the comparison entirely rather than left as a hole.
     let mut rows: Vec<(String, Vec<(String, report::Estimate)>)> = Vec::new();
+    // Kept beside the estimates rather than inside them: the estimate is what
+    // the table prints, these are what `--events` explains it with.
+    let mut counters: Vec<(String, Vec<(String, sim::Counters)>)> = Vec::new();
     let mut common: Option<Vec<String>> = None;
 
     for (core, variant) in &picks {
@@ -793,6 +909,7 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
         let s = synths.get(&(core.name.clone(), variant.name.clone()));
 
         let mut per_prog = Vec::new();
+        let mut per_prog_counters = Vec::new();
         for (prog, elf) in &built.programs {
             let mut o = run_options(cfg, &args2);
             o.json = Some(json_path(root, &args2, &core.name, &variant.name, "bench", &prog.name));
@@ -812,6 +929,7 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
                 continue;
             }
             per_prog.push((prog.name.clone(), report::estimate(rep.measured(), s, &cfg.energy)));
+            per_prog_counters.push((prog.name.clone(), rep.measured().clone()));
         }
 
         let names: Vec<String> = per_prog.iter().map(|(n, _)| n.clone()).collect();
@@ -820,6 +938,7 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
             Some(prev) => prev.into_iter().filter(|n| names.contains(n)).collect(),
         });
         rows.push((format!("{}/{}", core.name, variant.name), per_prog));
+        counters.push((format!("{}/{}", core.name, variant.name), per_prog_counters));
     }
 
     let common = common.unwrap_or_default();
@@ -921,6 +1040,24 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
     }
     t2.print();
 
+    if args.events {
+        // Totals over the benchmarks every variant ran, which is the only set
+        // of numbers two variants can be compared on.
+        let totals: Vec<(String, sim::Counters)> = counters
+            .iter()
+            .map(|(name, per_prog)| {
+                let mut sum = sim::Counters::default();
+                for n in &common {
+                    if let Some((_, c)) = per_prog.iter().find(|(p, _)| p == n) {
+                        sum.add(c);
+                    }
+                }
+                (name.clone(), sum)
+            })
+            .collect();
+        print_suite_events(root, "core/variant", &totals);
+    }
+
     println!("\n{MODEL_FOOTNOTE}");
     println!(
         "a variant with fewer cycles is not automatically faster: read `est time`, which\n\
@@ -982,6 +1119,9 @@ fn cmd_run_one(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
             rep.total.host_khz,
             if rep.has_roi { ", region of interest only" } else { "" }
         );
+        if args.events {
+            print_events(root, c, if rep.has_roi { "roi" } else { "whole program" });
+        }
     }
     if let Some(p) = &o.vcd {
         eprintln!("waveform: {}", p.display());

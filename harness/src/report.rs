@@ -80,6 +80,14 @@ impl Table {
         self
     }
 
+    /// For the one column of prose at the end of a table of numbers.
+    pub fn left_align(mut self, col: usize) -> Table {
+        if let Some(l) = self.left.get_mut(col) {
+            *l = true;
+        }
+        self
+    }
+
     pub fn row<S: AsRef<str>>(&mut self, cells: &[S]) {
         self.rows.push(cells.iter().map(|c| c.as_ref().to_string()).collect());
     }

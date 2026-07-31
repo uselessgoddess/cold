@@ -213,7 +213,7 @@ pub struct Report {
     pub roi: Option<Counters>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Counters {
     pub cycles: u64,
     pub instret: u64,
@@ -230,6 +230,20 @@ impl Counters {
     pub fn event(&self, name: &str) -> u64 {
         self.events.get(name).copied().unwrap_or(0)
     }
+
+    /// Add another run's counters into this one, for a total over a suite.
+    /// Cycles and events add; ipc is recomputed, because the average of two
+    /// ratios is not the ratio of the two sums and only one of those is true.
+    pub fn add(&mut self, o: &Counters) {
+        self.cycles += o.cycles;
+        self.instret += o.instret;
+        self.host_seconds += o.host_seconds;
+        self.ipc = if self.cycles > 0 { self.instret as f64 / self.cycles as f64 } else { 0.0 };
+        self.host_khz = 0.0;
+        for (k, v) in &o.events {
+            *self.events.entry(k.clone()).or_insert(0) += v;
+        }
+    }
 }
 
 impl Report {
@@ -242,5 +256,95 @@ impl Report {
     /// when the program marked one, the whole program otherwise.
     pub fn measured(&self) -> &Counters {
         self.roi.as_ref().filter(|_| self.has_roi).unwrap_or(&self.total)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The probe event table
+// ---------------------------------------------------------------------------
+
+/// One probe counter, as sim/cold_events.h describes it.
+pub struct Event {
+    pub name: String,
+    pub help: String,
+    /// True for "cycles lost to X", false for "times X happened". The two
+    /// answer different questions and are never added together.
+    pub is_cycle: bool,
+}
+
+/// Read the event table out of sim/cold_events.h.
+///
+/// The simulator already puts the counts in its report; what it does not put
+/// there is what they mean, and a column called `stall_muldiv` is only useful
+/// next to the sentence explaining it. `cold doctor` guarantees this file
+/// agrees with the RTL, so parsing it is parsing the truth.
+///
+/// A file that will not parse gives an empty table rather than an error: this
+/// is decoration for a run that already happened.
+pub fn event_table(root: &Path) -> Vec<Event> {
+    let Ok(text) = std::fs::read_to_string(root.join("sim/cold_events.h")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.starts_with("{\"") {
+            continue;
+        }
+        // {"name", "help", is_cycle},
+        let mut quoted = t.split('"').skip(1).step_by(2);
+        let (Some(name), Some(help)) = (quoted.next(), quoted.next()) else { continue };
+        let tail = t.rsplit('"').next().unwrap_or("");
+        out.push(Event {
+            name: name.to_string(),
+            help: help.to_string(),
+            is_cycle: tail.contains("true"),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    const TABLE: &str = r#"
+static const EventInfo kEvents[] = {
+    {"stall_fetch",  "cycles decode was starved by the fetch unit",   true },
+    {"branch_miss",  "retired conditional branches mispredicted",     false},
+};
+"#;
+
+    #[test]
+    fn the_event_table_is_read_with_its_help_text() {
+        let t = TempDir::new("events");
+        t.write("sim/cold_events.h", TABLE);
+        let ev = event_table(t.path());
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0].name, "stall_fetch");
+        assert_eq!(ev[0].help, "cycles decode was starved by the fetch unit");
+        assert!(ev[0].is_cycle, "a stall is counted in cycles");
+        assert_eq!(ev[1].name, "branch_miss");
+        assert!(!ev[1].is_cycle, "a mispredict is counted in events");
+    }
+
+    /// It decorates a run that already produced numbers, so it never fails.
+    #[test]
+    fn a_table_that_is_not_there_is_empty_rather_than_an_error() {
+        let t = TempDir::new("events-missing");
+        assert!(event_table(t.path()).is_empty());
+    }
+
+    /// The repository's own table, which is what every `--events` run prints.
+    #[test]
+    fn every_event_in_this_repository_explains_itself() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("harness/..");
+        let ev = event_table(root);
+        assert!(ev.len() >= 18, "{} events", ev.len());
+        for e in &ev {
+            assert!(!e.help.is_empty(), "{} has help text", e.name);
+        }
+        assert!(ev.iter().any(|e| e.is_cycle) && ev.iter().any(|e| !e.is_cycle));
     }
 }

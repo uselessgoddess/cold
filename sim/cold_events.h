@@ -20,7 +20,7 @@ static const EventInfo kEvents[] = {
     {"stall_hazard", "cycles decode was blocked by a data hazard",    true },
     {"stall_mem",    "cycles the memory stage waited for the bus",    true },
     {"stall_muldiv", "cycles execute waited for the mul/div unit",    true },
-    {"flush",        "cycles the front end was squashed",             false},
+    {"flush",        "cycles the front end was squashed",             true },
     {"branch",       "retired conditional branches",                  false},
     {"branch_taken", "retired conditional branches that were taken",  false},
     {"branch_miss",  "retired conditional branches mispredicted",     false},
