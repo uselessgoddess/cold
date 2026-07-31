@@ -1,0 +1,9 @@
+# Everything the harness produces lands under build/ and nothing else, so that
+# `rm -rf build` is always a complete clean.
+/build/
+
+# Fetched third-party sources (riscv-tests, CoreMark, Embench, liberty files).
+/third_party/
+
+# Rust
+/harness/target/

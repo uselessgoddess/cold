@@ -61,6 +61,8 @@ module frost_csr (
       12'hB82, 12'hC82: acc_rdata = minstret_q[63:32];
       default: acc_illegal = acc_valid;
     endcase
+    // the top two bits of the address say "read-only"; writing one is illegal
+    if (acc_valid && acc_write && (acc_addr[11:10] == 2'b11)) acc_illegal = 1'b1;
   end
 
   // ------------------------------------------------------------------ write

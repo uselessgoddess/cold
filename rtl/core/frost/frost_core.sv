@@ -20,7 +20,7 @@ module frost_core #(
     parameter int          FORWARDING    = 1,  // 0 = stall on every RAW hazard
     parameter int          BRANCH_PRED   = 1,  // 0 = never taken, 1 = BTFN, 2 = bimodal
     parameter int          BHT_BITS      = 6,  // bimodal table size = 2**BHT_BITS
-    parameter int          FETCH_CREDITS = 2,  // instruction requests in flight (1..8)
+    parameter int          FETCH_CREDITS = 4,  // instruction requests in flight (1..8)
     parameter int          MULDIV        = 1,  // RV32M present
     parameter int          MUL_BITS      = 32, // multiplier bits per cycle
     parameter int          DIV_BITS      = 1   // quotient bits per cycle
@@ -569,6 +569,14 @@ module frost_core #(
       end
     end else if (kill_ex) begin
       ex_valid <= 1'b0;
+    end else begin
+      // Sticky forwarding. A forwarded value is only on the bus for as long as
+      // its producer sits in MEM or WB; an instruction that stalls in EX for
+      // longer than that (a multi-cycle divide, a slow memory) would watch its
+      // operands revert to the stale values the register file handed out in ID.
+      // Writing the resolved values back into the ID/EX register keeps them.
+      ex_rs1_data <= fwd_a;
+      ex_rs2_data <= fwd_b;
     end
   end
 
