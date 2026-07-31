@@ -19,6 +19,8 @@ mod report;
 mod sim;
 mod sw;
 mod synth;
+#[cfg(test)]
+mod testutil;
 mod toolchain;
 
 use config::{Config, Core, Variant};

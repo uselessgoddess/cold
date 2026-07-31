@@ -184,3 +184,136 @@ impl Config {
         self.cores.iter().find(|c| c.name == name)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    fn load(text: &str) -> Result<Config, String> {
+        let t = TempDir::new("cores");
+        Config::load(&t.write("cores.toml", text))
+    }
+
+    #[test]
+    fn a_config_with_no_sections_is_all_defaults() {
+        let cfg = load("").expect("an empty cores.toml is valid");
+        assert_eq!(cfg.defaults.mem_base, 0x8000_0000);
+        assert_eq!(cfg.defaults.imem_latency, 1);
+        assert_eq!(cfg.synth.ns_per_level, 0.045);
+        assert_eq!(cfg.energy.pj_per_instret, 6.0);
+        assert!(cfg.cores.is_empty());
+    }
+
+    #[test]
+    fn a_section_overrides_only_what_it_names() {
+        let cfg = load("[defaults]\nimem_latency = 3\n").expect("valid");
+        assert_eq!(cfg.defaults.imem_latency, 3);
+        assert_eq!(cfg.defaults.dmem_latency, 1, "the rest keep their defaults");
+    }
+
+    #[test]
+    fn a_core_with_no_variants_is_rejected() {
+        let err = load("[[core]]\nname = \"frost\"\ndir = \"rtl/frost\"\n")
+            .expect_err("a core with nothing to build is a mistake");
+        assert!(err.contains("no variants"), "{err}");
+    }
+
+    /// Two variants of one name would make `cold compare a a` mean two
+    /// different things, and the second would silently never be selected.
+    #[test]
+    fn two_variants_of_the_same_name_are_rejected() {
+        let err = load(
+            "[[core]]\nname = \"frost\"\ndir = \"rtl/frost\"\n\
+             [[core.variant]]\nname = \"base\"\n[[core.variant]]\nname = \"base\"\n",
+        )
+        .expect_err("duplicate names are a mistake");
+        assert!(err.contains("two variants named `base`"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_file_says_which_file() {
+        let t = TempDir::new("cores-missing");
+        let err = Config::load(&t.path().join("cores.toml")).expect_err("no such file");
+        assert!(err.contains("cores.toml"), "{err}");
+    }
+
+    const TWO: &str = r#"
+        [[core]]
+        name = "frost"
+        dir = "rtl/frost"
+        [[core.variant]]
+        name = "slowmd"
+        [[core.variant]]
+        name = "base"
+        default = true
+        [[core.variant]]
+        name = "nomuldiv"
+        isa = "rv32i"
+        params = { MULDIV = 0, MODE = "lazy" }
+    "#;
+
+    #[test]
+    fn the_default_variant_is_the_one_that_says_so() {
+        let cfg = load(TWO).expect("valid");
+        let core = cfg.core("frost").expect("frost");
+        assert_eq!(core.default_variant().expect("a default").name, "base");
+        assert_eq!(core.variant("nomuldiv").expect("nomuldiv").name, "nomuldiv");
+        assert!(core.variant("nosuch").is_none());
+        assert!(cfg.core("nosuch").is_none());
+    }
+
+    #[test]
+    fn without_a_default_the_first_variant_is_it() {
+        let cfg = load(&TWO.replace("default = true", "")).expect("valid");
+        assert_eq!(cfg.cores[0].default_variant().expect("a default").name, "slowmd");
+    }
+
+    /// A variant without the M extension cannot run an rv32im binary, so the
+    /// ISA is per variant and everything else shares one build.
+    #[test]
+    fn the_isa_defaults_to_rv32im_and_a_variant_can_say_otherwise() {
+        let cfg = load(TWO).expect("valid");
+        let core = &cfg.cores[0];
+        assert_eq!(core.variant("base").unwrap().isa, "rv32im");
+        assert_eq!(core.variant("nomuldiv").unwrap().isa, "rv32i");
+    }
+
+    #[test]
+    fn parameters_print_the_way_verilator_and_yosys_want_them() {
+        let cfg = load(TWO).expect("valid");
+        let params = &cfg.cores[0].variant("nomuldiv").unwrap().params;
+        assert_eq!(params["MULDIV"].to_string(), "0");
+        assert_eq!(params["MODE"].to_string(), "lazy");
+    }
+
+    #[test]
+    fn a_core_is_every_sv_file_in_its_directory_sorted() {
+        let t = TempDir::new("sources");
+        t.write("rtl/frost/z_alu.sv", "");
+        t.write("rtl/frost/a_core.sv", "");
+        t.write("rtl/frost/notes.md", "");
+        t.write("rtl/frost/cold_defs.svh", "");
+        let cfg = load(TWO).expect("valid");
+        let sources = cfg.cores[0].sources(t.path()).expect("reads the directory");
+        let names: Vec<String> =
+            sources.iter().map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
+        // .svh is included by the .sv files, not compiled alongside them
+        assert_eq!(names, ["a_core.sv", "z_alu.sv"]);
+    }
+
+    /// The repository's own cores.toml, which is the one every command reads.
+    #[test]
+    fn the_repositorys_cores_toml_is_valid() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("harness/..");
+        let cfg = Config::load(&root.join("cores.toml")).expect("cores.toml loads");
+        assert!(!cfg.cores.is_empty());
+        for core in &cfg.cores {
+            assert!(core.default_variant().is_some(), "{} has a default variant", core.name);
+            assert!(root.join(&core.dir).is_dir(), "{} points at a directory", core.name);
+        }
+    }
+}

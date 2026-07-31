@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# ./cold -- the harness, without remembering where cargo put it.
+#
+# Every command in the documentation is `./cold something`, and this is why
+# that works from a fresh clone: it builds the release binary when the sources
+# are newer than it, and then gets out of the way. The build is quiet and
+# skipped entirely when nothing changed, so the wrapper costs a stat per file
+# and is safe to put in a loop.
+#
+#   ./cold doctor
+#   ./cold bench base
+#   ./cold compare base nomuldiv
+#
+# Nothing else in the repository shells out to this; the Rust binary is a
+# normal `cargo run --release -p cold` if you would rather.
+set -e
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+bin="$root/harness/target/release/cold"
+
+stale=1
+if [ -x "$bin" ]; then
+  # `find -newer` over the crate: any source, the manifest or the lockfile
+  # having a later mtime than the binary means cargo has work to do.
+  changed=$(find "$root/harness/src" "$root/harness/Cargo.toml" "$root/harness/Cargo.lock" \
+    -newer "$bin" -print -quit 2>/dev/null || true)
+  [ -z "$changed" ] && stale=0
+fi
+
+if [ "$stale" = 1 ]; then
+  # stderr, so that `./cold bench base > results.txt` still captures only results.
+  echo "building the harness..." >&2
+  cargo build --quiet --release --manifest-path "$root/harness/Cargo.toml" >&2
+fi
+
+exec "$bin" "$@"

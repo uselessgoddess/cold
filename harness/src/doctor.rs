@@ -266,3 +266,197 @@ pub fn run(root: &Path, cfg: &Config) -> bool {
     }
     ok
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+//
+// The event table is the reason this file exists: it is written once in
+// SystemVerilog and once in C++, and if the two ever disagree the harness keeps
+// running and attributes cycles to the wrong event. So the interesting tests
+// are the ones where the two tables drift, and what they assert is that the
+// drift is caught rather than that the agreement is reported.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    const RTL: &str = "\
+`ifndef COLD_DEFS_SVH
+localparam int COLD_EV_IMEM_REQ = 0;  // an instruction was fetched
+localparam int COLD_EV_DMEM_REQ = 1;
+localparam int COLD_EV_FLUSH    = 2;  // the pipeline was thrown away
+localparam int COLD_EV_COUNT    = 3;
+`endif
+";
+
+    const SIM: &str = "\
+static const Event kEvents[] = {
+    {\"imem_req\", \"instruction fetches\"},
+    {\"dmem_req\", \"data accesses\"},
+    {\"flush\", \"pipeline flushes\"},
+};
+";
+
+    fn root_with(rtl: &str, sim: &str) -> TempDir {
+        let t = TempDir::new("doctor");
+        t.write("rtl/cold_defs.svh", rtl);
+        t.write("sim/cold_events.h", sim);
+        t
+    }
+
+    #[test]
+    fn rtl_events_read_indices_past_the_comments() {
+        let t = root_with(RTL, SIM);
+        let ev = rtl_events(&t.path().join("rtl/cold_defs.svh")).expect("parses");
+        assert_eq!(
+            ev,
+            vec![
+                (0, "imem_req".to_string()),
+                (1, "dmem_req".to_string()),
+                (2, "flush".to_string())
+            ]
+        );
+        // COUNT is the width of the vector, not an event
+        assert!(!ev.iter().any(|(_, n)| n == "count"));
+    }
+
+    #[test]
+    fn sim_events_are_read_in_order() {
+        let t = root_with(RTL, SIM);
+        let ev = sim_events(&t.path().join("sim/cold_events.h")).expect("parses");
+        assert_eq!(
+            ev.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            ["imem_req", "dmem_req", "flush"]
+        );
+    }
+
+    #[test]
+    fn agreeing_tables_pass() {
+        let t = root_with(RTL, SIM);
+        let c = events_agree(t.path());
+        assert!(c.ok, "{}", c.detail);
+        assert!(c.detail.contains('3'), "{}", c.detail);
+    }
+
+    /// The failure this check exists for: someone inserts an event in the
+    /// middle of one table. Every counter after it then belongs to the wrong
+    /// name, and every number the harness prints is quietly wrong.
+    #[test]
+    fn an_event_inserted_in_the_middle_is_caught() {
+        let t = root_with(
+            "\
+localparam int COLD_EV_IMEM_REQ = 0;
+localparam int COLD_EV_STALL    = 1;
+localparam int COLD_EV_DMEM_REQ = 2;
+localparam int COLD_EV_FLUSH    = 3;
+localparam int COLD_EV_COUNT    = 4;
+",
+            SIM,
+        );
+        let c = events_agree(t.path());
+        assert!(!c.ok);
+        assert!(c.detail.contains("rtl says stall, sim says dmem_req"), "{}", c.detail);
+    }
+
+    #[test]
+    fn an_event_only_the_simulator_knows_is_caught() {
+        let sim = SIM.replace("};", "    {\"branch\", \"branches\"},\n};");
+        let c = events_agree(root_with(RTL, &sim).path());
+        assert!(!c.ok);
+        assert!(c.detail.contains("extra event `branch`"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_bit_the_simulator_never_names_is_caught() {
+        let rtl = RTL.replace(
+            "COLD_EV_COUNT    = 3",
+            "COLD_EV_BRANCH   = 3;\nlocalparam int COLD_EV_COUNT = 4",
+        );
+        let c = events_agree(root_with(&rtl, SIM).path());
+        assert!(!c.ok);
+        assert!(c.detail.contains("missing from sim"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_gap_in_the_rtl_indices_is_caught() {
+        let rtl = RTL.replace("COLD_EV_FLUSH    = 2", "COLD_EV_FLUSH    = 7");
+        let c = events_agree(root_with(&rtl, SIM).path());
+        assert!(!c.ok);
+        assert!(c.detail.contains("out of order or duplicated"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_missing_table_is_a_failure_rather_than_a_pass() {
+        let t = TempDir::new("doctor-empty");
+        let c = events_agree(t.path());
+        assert!(!c.ok);
+    }
+
+    // ---- the core contract ------------------------------------------------
+
+    fn cfg(toml_text: &str) -> Config {
+        toml::from_str(toml_text).expect("test config parses")
+    }
+
+    const CORES: &str = r#"
+        [[core]]
+        name = "frost"
+        dir = "rtl/frost"
+        [[core.variant]]
+        name = "base"
+        default = true
+        [[core.variant]]
+        name = "wide"
+        params = { FETCH_WIDTH = 2 }
+    "#;
+
+    const TOP: &str = "\
+module cold_top #(
+    parameter int FETCH_WIDTH = 1,
+    parameter int MULDIV = 1
+) (
+    input logic clk
+);
+endmodule
+";
+
+    #[test]
+    fn a_core_that_presents_the_contract_passes() {
+        let t = TempDir::new("contract");
+        t.write("rtl/frost/cold_top.sv", TOP);
+        let checks = cores_declare_contract(t.path(), &cfg(CORES));
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].ok, "{}", checks[0].detail);
+        assert!(checks[0].detail.contains("2 variants"), "{}", checks[0].detail);
+    }
+
+    /// A typo in cores.toml is otherwise reported by Verilator three minutes
+    /// into a sweep, as "no such parameter".
+    #[test]
+    fn a_variant_that_sets_a_parameter_nobody_declares_is_caught() {
+        let t = TempDir::new("contract-typo");
+        t.write("rtl/frost/cold_top.sv", TOP);
+        let bad = CORES.replace("FETCH_WIDTH = 2", "FETCH_WIDHT = 2");
+        let checks = cores_declare_contract(t.path(), &cfg(&bad));
+        assert!(!checks[0].ok);
+        assert!(checks[0].detail.contains("no parameter `FETCH_WIDHT`"), "{}", checks[0].detail);
+    }
+
+    #[test]
+    fn a_core_without_cold_top_is_caught() {
+        let t = TempDir::new("contract-notop");
+        t.write("rtl/frost/something.sv", "module something; endmodule\n");
+        let checks = cores_declare_contract(t.path(), &cfg(CORES));
+        assert!(!checks[0].ok);
+        assert!(checks[0].detail.contains("no `module cold_top`"), "{}", checks[0].detail);
+    }
+
+    #[test]
+    fn a_core_whose_directory_is_missing_is_caught() {
+        let t = TempDir::new("contract-nodir");
+        let checks = cores_declare_contract(t.path(), &cfg(CORES));
+        assert!(!checks[0].ok);
+        assert!(checks[0].detail.contains("rtl/frost"), "{}", checks[0].detail);
+    }
+}

@@ -528,3 +528,183 @@ pub fn newest(dir: &Path) -> Option<std::time::SystemTime> {
     }
     newest
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+//
+// Discovery is where a suite silently loses a program: a directory with no
+// sources, a header mistaken for one, a benchmark whose sources are fetched
+// into a path that moved. The tests build small trees and check what came back,
+// including the cases where the answer is deliberately nothing -- a fresh clone
+// has none of the third-party suites, and the harness has to work there.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    fn names(progs: &[Program]) -> Vec<String> {
+        progs.iter().map(|p| p.name.clone()).collect()
+    }
+
+    #[test]
+    fn a_suite_is_files_and_directories_of_files() {
+        let t = TempDir::new("discover");
+        t.write("sw/tests/alu.c", "int main(void) { return 0; }\n");
+        t.write("sw/tests/traps.S", "  li a0, 0\n");
+        t.write("sw/tests/README.md", "not a program\n");
+        t.write("sw/tests/pipeline/main.c", "int main(void) { return 0; }\n");
+        t.write("sw/tests/pipeline/helper.c", "void h(void) {}\n");
+        t.write("sw/tests/pipeline/helper.h", "void h(void);\n");
+        t.dir("sw/tests/notyet");
+
+        let progs = discover(t.path(), "tests").expect("discovers");
+        // sorted by path, and the empty directory and the readme are not programs
+        assert_eq!(names(&progs), ["alu", "pipeline", "traps"]);
+
+        let dir_prog = &progs[1];
+        assert_eq!(dir_prog.sources.len(), 2, "the header is not compiled");
+        assert_eq!(dir_prog.includes, vec![t.path().join("sw/tests/pipeline")]);
+        assert!(progs.iter().all(|p| p.suite == "tests" && p.link_script.is_none()));
+    }
+
+    #[test]
+    fn a_suite_that_is_not_there_is_not_an_error() {
+        let t = TempDir::new("discover-empty");
+        assert!(discover(t.path(), "tests").expect("no suite is fine").is_empty());
+    }
+
+    /// An assembly program that writes `mul` is testing the hardware
+    /// multiplier; there is no software substitute that keeps it meaningful, so
+    /// it has to be excluded from a core built without M. C is different: the
+    /// compiler calls libcold's __mulsi3 and the program still means something.
+    #[test]
+    fn assembly_that_uses_the_multiplier_says_so() {
+        let t = TempDir::new("muldiv");
+        t.write("sw/tests/mult.S", "  li a1, 3\n  mul a0, a1, a2\n  ret\n");
+        t.write("sw/tests/adds.S", "  add a0, a1, a2\n  ret\n");
+        // a mnemonic is a whole word: `mulberry` is a label, not a multiply
+        t.write("sw/tests/label.S", "mulberry:\n  ret\n");
+        t.write("sw/tests/calc.c", "int f(int a, int b) { return a * b / 3; }\n");
+
+        let progs = discover(t.path(), "tests").expect("discovers");
+        let by = |n: &str| progs.iter().find(|p| p.name == n).expect("program").needs_muldiv;
+        assert!(by("mult"));
+        assert!(!by("adds"));
+        assert!(!by("label"));
+        assert!(!by("calc"), "C reaches the soft multiply instead");
+    }
+
+    // ---- the suites that come from elsewhere -------------------------------
+
+    #[test]
+    fn the_fetched_suites_are_absent_in_a_fresh_clone() {
+        let t = TempDir::new("fresh");
+        assert!(riscv_tests(t.path()).expect("ok").is_empty());
+        assert!(coremark(t.path()).expect("ok").is_empty());
+        assert!(dhrystone(t.path()).expect("ok").is_empty());
+        assert!(embench(t.path()).expect("ok").is_empty());
+    }
+
+    #[test]
+    fn riscv_tests_are_named_after_their_set() {
+        let t = TempDir::new("riscv-tests");
+        t.write("third_party/riscv-tests/env/p/link.ld", "SECTIONS { }\n");
+        t.write("third_party/riscv-tests/isa/rv32ui/add.S", "");
+        t.write("third_party/riscv-tests/isa/rv32ui/sub.S", "");
+        t.write("third_party/riscv-tests/isa/rv32ui/Makefrag", "not a test\n");
+        t.write("third_party/riscv-tests/isa/rv32um/mul.S", "");
+
+        let progs = riscv_tests(t.path()).expect("discovers");
+        assert_eq!(names(&progs), ["rv32ui-p-add", "rv32ui-p-sub", "rv32um-p-mul"]);
+        assert!(progs.iter().all(|p| p.suite == RISCV_TESTS && p.link_script.is_some()));
+        // rv32um is the M extension by definition, and its sources reach the
+        // instruction through a macro the sw/ heuristic would never see
+        assert_eq!(progs.iter().filter(|p| p.needs_muldiv).count(), 1);
+        assert!(progs[2].needs_muldiv);
+    }
+
+    #[test]
+    fn coremark_needs_all_five_of_its_sources() {
+        let t = TempDir::new("coremark");
+        t.write("sw/coremark/core_portme.c", "");
+        for f in ["core_main.c", "core_list_join.c", "core_matrix.c", "core_state.c"] {
+            t.write(&format!("third_party/coremark/{f}"), "");
+        }
+        // four of five: a half-fetched tree is no benchmark rather than a
+        // benchmark that fails to link
+        assert!(coremark(t.path()).expect("ok").is_empty());
+
+        t.write("third_party/coremark/core_util.c", "");
+        let progs = coremark(t.path()).expect("ok");
+        assert_eq!(names(&progs), [COREMARK]);
+        assert_eq!(progs[0].suite, "bench");
+        assert_eq!(progs[0].sources.len(), 6, "the port plus the five");
+        // the port comes first on the include path, so its headers win
+        assert_eq!(progs[0].includes[0], t.path().join("sw/coremark"));
+    }
+
+    #[test]
+    fn dhrystone_comes_from_the_riscv_tests_checkout() {
+        let t = TempDir::new("dhrystone");
+        t.write("sw/dhrystone/dhry_portme.c", "");
+        t.write("third_party/riscv-tests/benchmarks/dhrystone/dhrystone_main.c", "");
+        t.write("third_party/riscv-tests/benchmarks/dhrystone/dhrystone.c", "");
+
+        let progs = dhrystone(t.path()).expect("ok");
+        assert_eq!(names(&progs), [DHRYSTONE]);
+        // the C of 1984 needs the compiler told, and only for this program
+        assert!(progs[0].cflags.contains(&"-Wno-implicit-int".to_string()));
+        assert_eq!(progs[0].includes[0], t.path().join("sw/dhrystone"));
+    }
+
+    fn embench_tree() -> TempDir {
+        let t = TempDir::new("embench");
+        t.write("sw/embench/boardsupport.c", "");
+        t.write("sw/embench/stdio.h", "");
+        t.write("third_party/embench/support/main.c", "");
+        t.write("third_party/embench/support/beebsc.c", "");
+        t.write("third_party/embench/src/crc32/crc_32.c", "");
+        t.write("third_party/embench/src/nettle-aes/nettle-aes.c", "");
+        t.write("third_party/embench/src/nettle-aes/nettle-aes.h", "");
+        t
+    }
+
+    #[test]
+    fn embench_is_one_program_per_directory() {
+        let t = embench_tree();
+        let progs = embench(t.path()).expect("discovers");
+        assert_eq!(names(&progs), ["embench-crc32", "embench-nettle-aes"]);
+
+        let p = &progs[0];
+        assert_eq!(p.suite, "bench", "they are benchmarks, not their own suite");
+        // the shared three, then the benchmark's own source
+        assert_eq!(p.sources.len(), 4);
+        assert!(p.sources[0].ends_with("sw/embench/boardsupport.c"));
+        assert!(p.sources.last().unwrap().ends_with("crc_32.c"));
+        // the port first, so its stdio.h is the one found
+        assert_eq!(p.includes[0], t.path().join("sw/embench"));
+        assert!(p.cflags.iter().any(|f| f == "-DGLOBAL_SCALE_FACTOR=1"));
+        assert!(p.cflags.iter().any(|f| f == "-DWARMUP_HEAT=0"));
+    }
+
+    /// wikisort takes the square root of a double, which needs compiler-rt or
+    /// libgcc, and this repository links neither on purpose.
+    #[test]
+    fn embench_leaves_out_the_benchmark_that_cannot_link() {
+        let t = embench_tree();
+        t.write("third_party/embench/src/wikisort/wikisort.c", "");
+        let progs = embench(t.path()).expect("discovers");
+        assert!(!names(&progs).contains(&"embench-wikisort".to_string()));
+        assert_eq!(progs.len(), 2);
+    }
+
+    /// A benchmark whose sources are not there at all is not an empty program.
+    #[test]
+    fn embench_skips_a_directory_with_no_sources() {
+        let t = embench_tree();
+        t.dir("third_party/embench/src/empty");
+        t.write("third_party/embench/src/README.md", "");
+        assert_eq!(embench(t.path()).expect("discovers").len(), 2);
+    }
+}

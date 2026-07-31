@@ -177,15 +177,23 @@ pub fn synth(
     }
 
     let mut result = parse(&log, cfg, &core.name, &variant.name, lib_name)?;
-    result.est_freq_mhz = if result.depth > 0 && cfg.synth.ns_per_level > 0.0 {
-        1000.0 / (result.depth as f64 * cfg.synth.ns_per_level)
-    } else {
-        0.0
-    };
+    result.est_freq_mhz = est_freq_mhz(result.depth, cfg.synth.ns_per_level);
 
     let text = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
     std::fs::write(&json, text).map_err(|e| format!("{}: {e}", json.display()))?;
     Ok(result)
+}
+
+/// The frequency model, in one place because it is the number people quote and
+/// the one that is not measured. Depth is gate levels; `ns_per_level` is from
+/// cores.toml. A design with no depth -- yosys never reached `ltp` -- gets zero,
+/// which every table prints as `-` rather than as a suspiciously round number.
+fn est_freq_mhz(depth: u64, ns_per_level: f64) -> f64 {
+    if depth > 0 && ns_per_level > 0.0 {
+        1000.0 / (depth as f64 * ns_per_level)
+    } else {
+        0.0
+    }
 }
 
 /// One `stat` block: how many cells of each type, and what the library says
@@ -331,5 +339,225 @@ fn default_ge(name: &str) -> f64 {
         0.67
     } else {
         1.33
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+//
+// Every number `cold synth` prints is read out of a yosys log by the two
+// functions above, so the fixtures here are trimmed from a real one -- the same
+// header lines, the same `-` for an unpriced cell, the same scientific notation
+// in the area column. What is being checked is that a log shaped like yosys's
+// produces the numbers the tables claim, and that a log that stopped early
+// produces an error rather than a plausible zero.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    /// A cores.toml with three gates priced and the rest left to the fallback.
+    fn cfg() -> Config {
+        toml::from_str(
+            r#"
+            [synth]
+            ns_per_level = 0.030
+            [synth.gate_equivalents]
+            "$_AND_" = 1.5
+            "$_XOR_" = 3.0
+            "$_DFF_P_" = 5.0
+            "#,
+        )
+        .expect("test config parses")
+    }
+
+    /// yosys's own progress stat, long before the mapping that counts.
+    const EARLY: &str = "\
+=== cold_top ===
+
+     999 cells
+     999   $_AND_
+";
+
+    /// The generic gate mapping: `abc -g`, then `stat`.
+    const GENERIC: &str = "\
+=== cold_top ===
+
+        +----------Local Count, excluding submodules.
+        | 
+    1200 wires
+      17 cells
+        4   $_AND_
+        2   $_XOR_
+        8   $_DFF_P_
+        2   $_MUX_
+        1   $scopeinfo
+";
+
+    const LTP: &str = "\
+15. Executing LTP pass (find longest path).
+
+Longest topological path in cold_top (length=91):
+    0: \\u_core.ex_insn [19]
+    1: $abc$70696$new_n3672 (via $abc$70696$auto$blifparse.cc:397:parse_blif$70844)
+";
+
+    /// The library mapping: `abc -liberty`, then `stat -liberty`.
+    const MAPPED: &str = "\
+=== cold_top ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+   22000        - wires
+      20 3.2E+03 cells
+       1        -   $scopeinfo
+       6    6.384   DFFR_X1
+      10 1.06E+03   AND2_X1
+       3     4.200   XOR2_X1
+
+   Area for cell type $scopeinfo is unknown!
+   Chip area for module '\\cold_top': 3212.068000
+";
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn read_stat_counts_generic_gates() {
+        let st = read_stat(GENERIC);
+        assert_eq!(st.cells, 17);
+        assert_eq!(st.counts.get("$_AND_"), Some(&4));
+        assert_eq!(st.counts.get("$_DFF_P_"), Some(&8));
+        // `1200 wires` comes before the cells line and is not a cell
+        assert_eq!(st.counts.get("wires"), None);
+        assert_eq!(st.chip_area, None);
+    }
+
+    #[test]
+    fn read_stat_reads_the_library_area() {
+        let st = read_stat(MAPPED);
+        assert_eq!(st.cells, 20);
+        assert_eq!(st.counts.get("DFFR_X1"), Some(&6));
+        // the middle column is an area, and `-` where the library has no price
+        assert_eq!(st.counts.get("$scopeinfo"), Some(&1));
+        assert!(close(st.chip_area.expect("chip area"), 3212.068));
+    }
+
+    /// The cell list ends at the first line that is not a cell line. Without
+    /// that rule a library whose cells are named like prose would be counted.
+    #[test]
+    fn read_stat_stops_at_the_first_line_that_is_not_a_cell() {
+        let st = read_stat(
+            "\
+      10 cells
+       4   $_AND_
+   Area for cell type $scopeinfo is unknown!
+       7   NotACell
+",
+        );
+        assert_eq!(st.counts.get("$_AND_"), Some(&4));
+        assert_eq!(st.counts.get("NotACell"), None);
+    }
+
+    #[test]
+    fn parse_takes_the_last_generic_block_before_ltp() {
+        let log = format!("{EARLY}{GENERIC}{LTP}{MAPPED}");
+        let r = parse(&log, &cfg(), "frost", "base", Some("nangate.lib".into())).expect("parses");
+
+        assert_eq!(r.depth, 91);
+        // 4*1.5 + 2*3.0 + 8*5.0 from the table, 2*2.33 for the unpriced $_MUX_.
+        // The 999 gates in the progress block are not in it, which is the point.
+        assert!(close(r.area_ge, 6.0 + 6.0 + 40.0 + 4.66), "area_ge was {}", r.area_ge);
+        assert_eq!(r.unknown_cells, vec!["$_MUX_".to_string()]);
+        // what the design is made of follows the library when there is one
+        assert_eq!(r.cells, 20);
+        assert_eq!(r.flops, 6);
+        assert!(close(r.area_um2.expect("square microns"), 3212.068));
+        assert_eq!(r.library.as_deref(), Some("nangate.lib"));
+    }
+
+    #[test]
+    fn parse_without_a_library_counts_the_generic_gates() {
+        let log = format!("{EARLY}{GENERIC}{LTP}");
+        let r = parse(&log, &cfg(), "frost", "base", None).expect("parses");
+        assert_eq!(r.cells, 17);
+        assert_eq!(r.flops, 8);
+        assert_eq!(r.area_um2, None);
+        assert_eq!(r.depth, 91);
+    }
+
+    #[test]
+    fn parse_refuses_a_log_with_no_statistics() {
+        let err = parse("yosys said nothing useful\n", &cfg(), "frost", "base", None)
+            .expect_err("no cold_top block is an error");
+        assert!(err.contains("no statistics"), "{err}");
+    }
+
+    /// A liberty file that produced no chip area means the mapping did not
+    /// happen; reporting the generic numbers under a library's name would be a
+    /// quiet lie about what was measured.
+    #[test]
+    fn parse_refuses_a_library_that_priced_nothing() {
+        let log = format!("{GENERIC}{LTP}");
+        let err = parse(&log, &cfg(), "frost", "base", Some("nangate.lib".into()))
+            .expect_err("a library with no area is an error");
+        assert!(err.contains("no chip area"), "{err}");
+    }
+
+    /// yosys can die between `stat` and `ltp`. Depth zero prints as `-`.
+    #[test]
+    fn parse_survives_a_log_that_never_reached_ltp() {
+        let r = parse(GENERIC, &cfg(), "frost", "base", None).expect("parses");
+        assert_eq!(r.depth, 0);
+        assert!(close(est_freq_mhz(r.depth, 0.030), 0.0));
+    }
+
+    #[test]
+    fn frequency_follows_depth() {
+        // 91 levels at 30ps each is 2.73ns, which is 366MHz
+        assert!(close(est_freq_mhz(91, 0.030), 1000.0 / 2.73));
+        // half the depth is twice the frequency, which is the whole model
+        assert!(close(est_freq_mhz(46, 0.030) / est_freq_mhz(92, 0.030), 2.0));
+        assert_eq!(est_freq_mhz(0, 0.030), 0.0);
+        assert_eq!(est_freq_mhz(91, 0.0), 0.0);
+    }
+
+    #[test]
+    fn flops_are_recognised_in_three_naming_schemes() {
+        for name in ["$_DFF_P_", "$_SDFFCE_PN0P_", "DFFR_X1", "sky130_fd_sc_hd__dfxtp_1"] {
+            assert!(is_flop(name), "{name} is a flop");
+        }
+        for name in ["$_AND_", "MUX2_X1", "NAND2_X1"] {
+            assert!(!is_flop(name), "{name} is not a flop");
+        }
+    }
+
+    #[test]
+    fn unpriced_cells_are_approximated_by_kind() {
+        assert!(close(default_ge("$_XOR_"), 2.67));
+        assert!(close(default_ge("$_MUX_"), 2.33));
+        assert!(close(default_ge("$_AOI3_"), 1.83));
+        assert!(close(default_ge("$_NOT_"), 0.67));
+        assert!(close(default_ge("$_AND_"), 1.33));
+        // a plain flop, then one with an enable
+        assert!(close(default_ge("$_DFF_P_"), 5.0));
+        assert!(close(default_ge("$_DFFE_PP_"), 6.0));
+    }
+
+    #[test]
+    fn liberty_picks_one_file_and_tolerates_none() {
+        let t = TempDir::new("liberty");
+        assert_eq!(liberty(t.path()), None, "no synth/lib at all");
+        t.dir("synth/lib");
+        assert_eq!(liberty(t.path()), None, "an empty synth/lib");
+        t.write("synth/lib/README.md", "put a .lib here\n");
+        assert_eq!(liberty(t.path()), None, "only a readme");
+        t.write("synth/lib/zzz.lib", "");
+        t.write("synth/lib/aaa.lib", "");
+        // sorted, so two machines with the same two files agree
+        assert_eq!(liberty(t.path()), Some(t.path().join("synth/lib/aaa.lib")));
     }
 }
