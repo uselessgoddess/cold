@@ -185,6 +185,21 @@ pub fn run(root: &Path, cfg: &Config) -> bool {
         }
     }
 
+    // Optional, and never a failure: the harness reports area either way, in
+    // different units. Worth saying which, since the number moves when it changes.
+    match crate::synth::liberty(root) {
+        Some(l) => println!(
+            "  {:<8} {:<18} {:<24} area in square microns",
+            "ok",
+            "cell library",
+            l.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        None => println!(
+            "  {:<8} {:<18} {:<24} area in NAND2 equivalents; synth/fetch-liberty.sh adds one",
+            "absent", "cell library", "-"
+        ),
+    }
+
     println!("\nrepository");
     let mut checks = vec![events_agree(root)];
     checks.extend(cores_declare_contract(root, cfg));

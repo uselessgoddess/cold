@@ -625,27 +625,36 @@ fn cmd_synth(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
     let picks = select(cfg, args)?;
     let results = synth_all(root, cfg, &picks, &tc, args);
 
-    let mut t = Table::new(&[
-        "core/variant",
-        "cells",
-        "flops",
-        "area (ge)",
-        "depth",
-        "est mhz",
-        "ns/cycle",
-    ]);
+    // The square micron column only exists when someone put a library in
+    // synth/lib, so the table grows a column rather than changing what an
+    // existing one means.
+    let lib = results.values().find_map(|s| s.library.clone());
+    let mut cols: Vec<&str> = vec!["core/variant", "cells", "flops", "area (ge)"];
+    if lib.is_some() {
+        cols.push("area (um2)");
+    }
+    cols.extend(["depth", "est mhz", "ns/cycle"]);
+    let mut t = Table::new(&cols);
     for (core, variant) in &picks {
         let key = (core.name.clone(), variant.name.clone());
         match results.get(&key) {
-            Some(s) => t.row(&[
-                format!("{}/{}", core.name, variant.name),
-                num(s.cells),
-                num(s.flops),
-                num(s.area_ge as u64),
-                s.depth.to_string(),
-                format!("{:.0}", s.est_freq_mhz),
-                format!("{:.3}", s.ns_per_cycle()),
-            ]),
+            Some(s) => {
+                let mut row = vec![
+                    format!("{}/{}", core.name, variant.name),
+                    num(s.cells),
+                    num(s.flops),
+                    num(s.area_ge as u64),
+                ];
+                if lib.is_some() {
+                    row.push(s.area_um2.map(|a| num(a as u64)).unwrap_or_else(|| "-".into()));
+                }
+                row.extend([
+                    s.depth.to_string(),
+                    format!("{:.0}", s.est_freq_mhz),
+                    format!("{:.3}", s.ns_per_cycle()),
+                ]);
+                t.row(&row);
+            }
             None => t.row(&[format!("{}/{}", core.name, variant.name), "failed".into()]),
         }
     }
@@ -663,9 +672,13 @@ fn cmd_synth(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
             unknown.join(", ")
         );
     }
-    let source = results.values().next().map(|s| s.area_source.clone()).unwrap_or_default();
-    println!("\narea from: {source}.  depth is the longest topological path, a pessimistic");
-    println!("proxy for the critical path; frequency is depth x cores.toml's ns_per_level.");
+    println!("\ngate equivalents come from cores.toml's table over yosys's generic gates.");
+    match &lib {
+        Some(l) => println!("square microns come from {l}."),
+        None => println!("put a library in synth/lib (synth/fetch-liberty.sh) for real area."),
+    }
+    println!("depth is the longest topological path, a pessimistic proxy for the critical");
+    println!("path; frequency is depth x cores.toml's ns_per_level.");
     Ok(results.len() == picks.len())
 }
 
