@@ -43,7 +43,13 @@ module frost_bpred #(
 
       always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-          for (int i = 0; i < ENTRIES; i++) bht[i] <= 2'b01; // weakly not-taken
+          // Blocking, and deliberately so: a non-blocking assignment to an
+          // array inside a loop is what Verilator calls BLKLOOPINIT, and it
+          // refuses the table sizes it cannot unroll (BHT_BITS = 8 is already
+          // too big for 5.020). Nothing else in this block reads bht, so the
+          // two are equivalent here -- and this way every table size builds on
+          // every version.
+          for (int i = 0; i < ENTRIES; i++) bht[i] = 2'b01; // weakly not-taken
         end else if (update_valid) begin
           if (update_taken) begin
             if (bht[uidx] != 2'b11) bht[uidx] <= bht[uidx] + 2'b01;

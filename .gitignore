@@ -11,3 +11,6 @@
 
 # Rust
 /harness/target/
+
+# Downloaded CI logs, kept locally while debugging a red run.
+/ci-logs/

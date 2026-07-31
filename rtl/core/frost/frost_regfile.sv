@@ -19,7 +19,10 @@ module frost_regfile (
   // synthesis: inferred as flops (a 32x32 2R1W SRAM makes no sense at this size)
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      for (int i = 1; i < 32; i++) regs[i] <= 32'b0;
+      // Blocking for the same reason as frost_bpred's reset loop: a delayed
+      // assignment to an array inside a loop is a portability trap, and the
+      // reset branch is the one place where the distinction cannot matter.
+      for (int i = 1; i < 32; i++) regs[i] = 32'b0;
     end else if (we && waddr != 5'd0) begin
       regs[waddr] <= wdata;
     end
