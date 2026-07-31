@@ -222,6 +222,100 @@ pub fn dhrystone(root: &Path) -> std::io::Result<Vec<Program>> {
     }])
 }
 
+/// The port directory, the third_party directory, and the prefix every one of
+/// these programs is reported under.
+pub const EMBENCH: &str = "embench";
+
+/// The one benchmark that needs arithmetic this repository does not link.
+///
+/// wikisort computes `sqrt` of a double. A core with no FPU reaches that
+/// through compiler-rt or libgcc -- __floatsidf, __fixdfsi and a soft-float
+/// square root -- and cold links neither: every instruction a program executes
+/// comes from sw/, which is what makes "the same binary on two cores" true and
+/// a cycle count attributable to the design. Linking someone else's soft-float
+/// library would put thousands of instructions nobody here wrote inside the
+/// region of interest, and this benchmark would then mostly measure them.
+///
+/// The other benchmarks with floating point in them -- depthconv and xgboost --
+/// are not here, because they link: their float arithmetic is either single
+/// precision the compiler expands inline or code the optimiser drops. They are
+/// built and run like the rest, and they verify their own results like the rest.
+const EMBENCH_NEEDS_FLOAT: &[&str] = &["wikisort"];
+
+/// Embench IoT, if someone fetched it: one program per directory under src/.
+///
+/// Each benchmark is its own program with its own verification -- Embench's
+/// main() returns non-zero when verify_benchmark fails, which is exactly the
+/// verdict `cold bench` already reads -- so twenty of them arrive as twenty
+/// rows in the table rather than one number.
+pub fn embench(root: &Path) -> std::io::Result<Vec<Program>> {
+    let base = root.join("third_party").join(EMBENCH);
+    let support = base.join("support");
+    let port = root.join("sw").join(EMBENCH);
+    let src = base.join("src");
+    if !support.join("main.c").is_file() || !src.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    // main.c is the same for every benchmark, beebsc.c is the library they
+    // share, and board.c/chip.c are wrappers around a board support file that
+    // the Python build system copies into place. Ours is already in the port
+    // directory, so those two wrappers are not used.
+    let common =
+        vec![port.join("boardsupport.c"), support.join("main.c"), support.join("beebsc.c")];
+
+    let mut dirs: Vec<PathBuf> =
+        std::fs::read_dir(&src)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    dirs.sort();
+
+    let mut out = Vec::new();
+    for dir in dirs {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !dir.is_dir() || EMBENCH_NEEDS_FLOAT.contains(&name.as_str()) {
+            continue;
+        }
+        let mut sources = common.clone();
+        let mut own: Vec<PathBuf> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| is_source(p))
+            .collect();
+        if own.is_empty() {
+            continue;
+        }
+        own.sort();
+        sources.extend(own);
+        out.push(Program {
+            name: format!("{EMBENCH}-{name}"),
+            suite: "bench".to_string(),
+            needs_muldiv: false,
+            sources,
+            // The port first, so its stdio.h is the one found; then support/,
+            // then the benchmark's own directory.
+            includes: vec![port.clone(), support.clone(), dir],
+            link_script: None,
+            cflags: [
+                // Embench scales each benchmark by these two. The global one is
+                // 1 in Embench's own default configuration and is left there;
+                // the warm-up is not, because a core with no caches warms
+                // nothing and every repetition would be pure simulation time.
+                "-DGLOBAL_SCALE_FACTOR=1",
+                "-DWARMUP_HEAT=0",
+                // GNU C of the 2010s: old-style definitions and a few unused
+                // results. The sources are used as published, so the warnings
+                // are turned off rather than the code changed.
+                "-Wno-implicit-function-declaration",
+                "-Wno-deprecated-non-prototype",
+                "-Wno-unknown-pragmas",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        });
+    }
+    Ok(out)
+}
+
 fn is_source(p: &Path) -> bool {
     matches!(p.extension().and_then(|e| e.to_str()), Some("c") | Some("S"))
 }

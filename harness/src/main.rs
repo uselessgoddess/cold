@@ -289,6 +289,7 @@ fn suite_programs(root: &Path, suite: &str) -> Result<Vec<sw::Program>, String> 
     if suite == "bench" {
         progs.extend(sw::coremark(root).map_err(|e| format!("{}: {e}", sw::COREMARK))?);
         progs.extend(sw::dhrystone(root).map_err(|e| format!("{}: {e}", sw::DHRYSTONE))?);
+        progs.extend(sw::embench(root).map_err(|e| format!("{}: {e}", sw::EMBENCH))?);
     }
     Ok(progs)
 }
@@ -624,6 +625,9 @@ fn run_bench(
     }
     if sw::coremark(root).map(|p| p.is_empty()).unwrap_or(true) {
         println!("coremark is not here; ./sw/fetch-coremark.sh adds it.");
+    }
+    if sw::embench(root).map(|p| p.is_empty()).unwrap_or(true) {
+        println!("embench is not here; ./sw/fetch-embench.sh adds eighteen more workloads.");
     }
     println!("{MODEL_FOOTNOTE}\n");
     Ok(ok)

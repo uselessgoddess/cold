@@ -215,6 +215,23 @@ pub fn run(root: &Path, cfg: &Config) -> bool {
         );
     }
 
+    // And the suite that is a suite, which is the one worth having when an idea
+    // is supposed to help everything rather than one loop.
+    let emb = crate::sw::embench(root).unwrap_or_default();
+    if emb.is_empty() {
+        println!(
+            "  {:<8} {:<18} {:<24} sw/fetch-embench.sh adds eighteen small real workloads",
+            "absent", "embench", "-"
+        );
+    } else {
+        println!(
+            "  {:<8} {:<18} {:<24} run by `cold bench` as embench-<name>",
+            "ok",
+            "embench",
+            format!("{} benchmarks", emb.len())
+        );
+    }
+
     // Optional, and never a failure: the harness reports area either way, in
     // different units. Worth saying which, since the number moves when it changes.
     match crate::synth::liberty(root) {
