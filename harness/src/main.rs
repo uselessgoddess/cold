@@ -556,7 +556,9 @@ fn run_bench(
                     format!("{:.3}", e.ipc),
                     e.est_ns.map(si_time).unwrap_or_else(|| "-".into()),
                     e.energy_nj.map(si_energy).unwrap_or_else(|| "-".into()),
-                    format!("{:.0}", c.host_khz),
+                    // wall-clock is a property of the whole run, not of the
+                    // region of interest inside it
+                    format!("{:.0}", rep.total.host_khz),
                 ]);
             }
             None => t.row(&[prog.name.clone(), format!("NO REPORT (exit {})", r.status)]),
@@ -792,9 +794,14 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
     );
     println!("(geometric means; every ratio is against {})\n", base.0);
 
+    // Two "vs base" columns on purpose. The one next to cycles is what the
+    // simulation counted; the one next to est time is what the silicon would
+    // do. They disagree exactly when a variant bought cycles with a longer
+    // critical path, which is the disagreement this harness exists to show.
     let mut t = Table::new(&[
         "core/variant",
         "cycles",
+        "vs base",
         "ipc",
         "est mhz",
         "est time",
@@ -811,6 +818,7 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
         t.row(&[
             name.clone(),
             num(*cycles as u64),
+            if i == 0 { "-".into() } else { ratio(*cycles, base.1) },
             format!("{ipc:.3}"),
             if *freq > 0.0 { format!("{freq:.0}") } else { "-".into() },
             if *time > 0.0 { si_time(*time) } else { "-".into() },
@@ -895,12 +903,13 @@ fn cmd_run_one(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
     if let Some(rep) = &r.report {
         let c = rep.measured();
         eprintln!(
-            "{} cycles, {} instructions, ipc {:.3}, simulated in {:.2}s ({:.0} kHz)",
+            "{} cycles, {} instructions, ipc {:.3}, simulated in {:.2}s ({:.0} kHz){}",
             num(c.cycles),
             num(c.instret),
             c.ipc,
-            c.host_seconds,
-            c.host_khz
+            rep.total.host_seconds,
+            rep.total.host_khz,
+            if rep.has_roi { ", region of interest only" } else { "" }
         );
     }
     if let Some(p) = &o.vcd {
