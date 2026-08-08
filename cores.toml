@@ -1,0 +1,161 @@
+# cores.toml -- everything the harness knows about the designs in this repository.
+#
+# A core is a directory of SystemVerilog that presents `module cold_top` with
+# the port list in rtl/core/frost/frost_top.sv. A *variant* is that same core
+# with different parameters, and nothing else: no generated files, no #ifdefs,
+# no second copy of the RTL. That restriction is what keeps `cold compare`
+# honest -- two rows of its table always came from the same sources.
+#
+# Adding a variant is three lines here. Adding a core is a directory and a
+# [[core]] block. See docs/adding-a-core.md.
+
+[defaults]
+mem_base     = 0x80000000
+mem_size     = 16777216      # 16 MiB is plenty and keeps the simulator's cache warm
+max_cycles   = 200000000
+imem_latency = 1             # cycles from request accepted to response; 1 is a perfect cache
+dmem_latency = 1
+
+# ---------------------------------------------------------------------------
+# The frequency and energy models.
+#
+# Cycles, instructions and IPC are *counted*: they are exactly what the design
+# does. Area is *synthesised*: yosys really maps the RTL to gates. Frequency
+# and energy are *modelled*, because a free toolchain has no timing engine and
+# no power engine, and pretending otherwise would be the worst kind of lie for
+# a harness whose whole job is comparison.
+#
+# What that means in practice: trust the ratios between variants, not the
+# absolute numbers. Both models are linear in things yosys and the simulator
+# measure exactly, so a variant that doubles its logic depth really does show
+# up as half the frequency.
+# ---------------------------------------------------------------------------
+[synth]
+# yosys has no timing engine, so `cold synth` uses the longest topological path
+# through the mapped netlist as a proxy for logic depth and multiplies it by
+# this. The proxy is pessimistic -- it happily counts paths static timing would
+# rule out -- and it is pessimistic in the same way for every variant, which is
+# what makes the ratio between two rows worth reading.
+#
+# 30 ps per level puts frost's 91-level base configuration at ~366 MHz and its
+# 65-level slow-multiply configuration at ~513 MHz. That is the right
+# neighbourhood for a simple in-order core on an open 45 nm library.
+ns_per_level = 0.030
+
+# Gate equivalents, NAND2 = 1, for the cell set `cold synth` asks abc to map
+# to. Used when no liberty file has been fetched, so that the harness produces
+# an area number on a machine with nothing but yosys installed. Drop a .lib
+# into synth/lib/ (see synth/fetch-liberty.sh) and real cell areas are used
+# instead, at which point this table is ignored.
+[synth.gate_equivalents]
+"$_NAND_"    = 1.0
+"$_NOR_"     = 1.0
+"$_AND_"     = 1.33
+"$_OR_"      = 1.33
+"$_NOT_"     = 0.67
+"$_XOR_"     = 2.67
+"$_XNOR_"    = 2.67
+"$_ANDNOT_"  = 1.33
+"$_ORNOT_"   = 1.33
+"$_MUX_"     = 2.33
+"$_NMUX_"    = 2.0
+"$_AOI3_"    = 1.67
+"$_OAI3_"    = 1.67
+"$_AOI4_"    = 2.0
+"$_OAI4_"    = 2.0
+"$_DFF_P_"     = 5.0
+"$_DFF_N_"     = 5.0
+"$_DFF_PN0_"   = 6.0
+"$_DFF_PP0_"   = 6.0
+"$_DFF_PN1_"   = 6.0
+"$_DFF_PP1_"   = 6.0
+"$_DFFE_PP_"   = 6.0
+"$_DFFE_PN_"   = 6.0
+"$_DFFE_PN0P_" = 7.0
+"$_DFFE_PN0N_" = 7.0
+"$_DFFE_PP0P_" = 7.0
+"$_DFFE_PN1P_" = 7.0
+"$_DFFE_PP1P_" = 7.0
+"$_SDFF_PP0_"    = 6.0
+"$_SDFF_PN0_"    = 6.0
+"$_SDFFE_PP0P_"  = 7.0
+"$_SDFFCE_PP0P_" = 7.0
+"$_SDFFCE_PN0P_" = 7.0
+"$_SDFFCE_PP1P_" = 7.0
+"$_SDFFCE_PN1P_" = 7.0
+
+# Picojoules. Order-of-magnitude figures for a 45 nm process; the leakage and
+# clock term scales with synthesised area, the rest with what the core actually
+# did. An experiment that trades area for cycles moves both terms at once,
+# which is exactly the trade the numbers exist to expose.
+[energy]
+pj_per_kge_cycle = 0.60   # clock tree + leakage, per 1000 gate equivalents per cycle
+pj_per_instret   = 6.0    # decode, register file, writeback
+pj_per_imem_req  = 12.0   # an instruction memory access
+pj_per_dmem_req  = 15.0   # a data memory access
+pj_per_mul       = 5.0
+pj_per_div       = 2.0    # per iteration cycle, not per divide
+pj_per_flush     = 3.0
+
+# ---------------------------------------------------------------------------
+
+[[core]]
+name        = "frost"
+description = "five-stage in-order RV32IM_Zicsr, the baseline to beat"
+dir         = "rtl/core/frost"
+
+  # Tests this core does not claim to pass. `cold test` prints the name and the
+  # reason instead of running it, so an omission stays visible.
+  [core.cannot]
+  "rv32ui-p-ma_data" = "frost traps on a misaligned load or store, which the spec permits; the test requires hardware that completes them"
+
+  [[core.variant]]
+  name        = "base"
+  description = "the default configuration"
+  default     = true
+
+  [[core.variant]]
+  name        = "noforward"
+  description = "no bypass network: every dependent instruction interlocks"
+  params      = { FORWARDING = 0 }
+
+  [[core.variant]]
+  name        = "nopred"
+  description = "branches always predicted not-taken"
+  params      = { BRANCH_PRED = 0 }
+
+  [[core.variant]]
+  name        = "bimodal"
+  description = "two-bit saturating counters instead of one bit"
+  params      = { BRANCH_PRED = 2 }
+
+  [[core.variant]]
+  name        = "bht256"
+  description = "bimodal with sixteen times the history table"
+  params      = { BRANCH_PRED = 2, BHT_BITS = 8 }
+
+  [[core.variant]]
+  name        = "credits1"
+  description = "one instruction fetch in flight: the fetch unit starves decode"
+  params      = { FETCH_CREDITS = 1 }
+
+  [[core.variant]]
+  name        = "credits8"
+  description = "eight instruction fetches in flight"
+  params      = { FETCH_CREDITS = 8 }
+
+  [[core.variant]]
+  name        = "slowmd"
+  description = "one bit per cycle of multiply: small, and very slow"
+  params      = { MUL_BITS = 1, DIV_BITS = 1 }
+
+  [[core.variant]]
+  name        = "fastmd"
+  description = "single-cycle multiply, four bits per cycle of divide"
+  params      = { MUL_BITS = 32, DIV_BITS = 4 }
+
+  [[core.variant]]
+  name        = "nomuldiv"
+  description = "no M extension at all; the software multiplies in a loop"
+  params      = { MULDIV = 0 }
+  isa         = "rv32i"
