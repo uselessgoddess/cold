@@ -15,14 +15,13 @@
 //! way, so the two setups disagree about area and agree about frequency.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Core, Variant};
-use crate::sw::pretty;
+use crate::{Error, Result, cmd, fs};
 
 /// The gate set abc maps to. A richer set than plain NAND/NOR is closer to
 /// what a real standard cell library offers, and stops a 32-bit multiplier
@@ -70,26 +69,9 @@ pub fn out_path(root: &Path, core: &str, variant: &str) -> PathBuf {
 /// A liberty file, if someone fetched one. Optional on purpose: the harness
 /// has to produce an area number on a machine with nothing but yosys.
 pub fn liberty(root: &Path) -> Option<PathBuf> {
-    let dir = root.join("synth/lib");
-    let mut libs: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "lib").unwrap_or(false))
-        .collect();
-    libs.sort();
-    libs.into_iter().next()
-}
-
-fn stale(json: &Path, sources: &[PathBuf], root: &Path) -> bool {
-    let Ok(t) = json.metadata().and_then(|m| m.modified()) else { return true };
-    let mut inputs: Vec<PathBuf> = sources.to_vec();
-    inputs.push(root.join("cores.toml"));
-    inputs.push(root.join("rtl/cold_defs.svh"));
-    inputs.iter().any(|p| match p.metadata().and_then(|m| m.modified()) {
-        Ok(s) => s > t,
-        Err(_) => true,
-    })
+    // Sorted, so two machines holding the same two files pick the same one.
+    let libs = fs::entries(&root.join("synth/lib")).ok()?;
+    libs.into_iter().find(|p| p.extension().is_some_and(|x| x == "lib"))
 }
 
 pub fn synth(
@@ -100,26 +82,25 @@ pub fn synth(
     variant: &Variant,
     force: bool,
     verbose: bool,
-) -> Result<SynthResult, String> {
+) -> Result<SynthResult> {
     let json = out_path(root, &core.name, &variant.name);
-    let sources = core.sources(root).map_err(|e| format!("{}: {e}", core.dir))?;
+    let sources = core.sources(root)?;
     let lib = liberty(root);
     let lib_name: Option<String> =
         lib.as_ref().map(|l| l.file_name().unwrap_or_default().to_string_lossy().into());
-    if !force && !stale(&json, &sources, root) {
-        if let Ok(text) = fs::read_to_string(&json) {
-            if let Ok(r) = json::from_str::<SynthResult>(&text) {
-                // Adding or removing a library changes the answer, and neither
-                // touches a source file, so mtimes alone would not notice.
-                if r.library == lib_name {
-                    return Ok(r);
-                }
-            }
+    let inputs =
+        sources.iter().cloned().chain([root.join("cores.toml"), root.join("rtl/cold_defs.svh")]);
+    if !force && !fs::stale(&json, inputs) {
+        // Adding or removing a library changes the answer, and neither touches
+        // a source file, so mtimes alone would not notice.
+        match fs::read_json::<SynthResult>(&json) {
+            Ok(cached) if cached.library == lib_name => return Ok(cached),
+            _ => {}
         }
     }
 
     let dir = json.parent().unwrap().to_path_buf();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    fs::create_dir(&dir)?;
 
     let mut script = String::new();
     script.push_str(&format!(
@@ -154,32 +135,24 @@ pub fn synth(
     }
 
     let script_path = dir.join("synth.ys");
-    std::fs::write(&script_path, &script).map_err(|e| format!("{}: {e}", script_path.display()))?;
+    fs::write(&script_path, &script)?;
 
     let mut cmd = Command::new(yosys);
     cmd.current_dir(root).arg("-s").arg(&script_path);
-    if verbose {
-        eprintln!("+ {}", pretty(&cmd));
-    }
-    let out = cmd.output().map_err(|e| format!("{yosys}: {e}"))?;
+    let out = cmd::output(&mut cmd, verbose)?;
+    // The log is what a failure points at, so it is written either way.
     let log =
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let log_path = dir.join("yosys.log");
-    let _ = std::fs::write(&log_path, &log);
+    fs::write(&log_path, &log)?;
     if !out.status.success() {
-        return Err(format!(
-            "yosys failed for {}/{}; see {}",
-            core.name,
-            variant.name,
-            log_path.display()
-        ));
+        let (core, variant) = (core.name.clone(), variant.name.clone());
+        return Err(Error::Yosys { core, variant, log: log_path });
     }
 
     let mut result = parse(&log, cfg, &core.name, &variant.name, lib_name)?;
     result.est_freq_mhz = est_freq_mhz(result.depth, cfg.synth.ns_per_level);
-
-    let text = json::to_string_pretty(&result).map_err(|e| e.to_string())?;
-    fs::write(&json, text).map_err(|e| format!("{}: {e}", json.display()))?;
+    fs::write_json(&json, &result)?;
     Ok(result)
 }
 
@@ -199,10 +172,32 @@ struct Stat {
     chip_area: Option<f64>,
 }
 
-/// A stat line is `<count> <name>`, or `<count> <area> <name>` when yosys was
-/// given a liberty file (`8  -  $scopeinfo`, `358  380.912  AND2_X1`). The
-/// per-cell-type lines follow the `cells` line and stop at the first line that
-/// is not one, which is how a library cell named like prose stays out.
+/// One line of a `stat` block, as a count and the thing counted -- where the
+/// total reads as the cell type `cells`, because that is how yosys writes it.
+///
+/// The two yosys layouts disagree about the order. Up to 0.35 -- Ubuntu 24.04
+/// still ships 0.33 -- the list is `$_AND_  229` under a `Number of cells:`
+/// heading; from 0.36 it is a table, `229  -  $_AND_`, whose middle column is
+/// what the library charges for the cell (`-` where it prices nothing). A cell
+/// type is never a bare number, so whichever field is one is the count.
+fn cell_line<'a>(fields: &[&'a str]) -> Option<(u64, &'a str)> {
+    match *fields {
+        ["Number", "of", "cells:", n] => Some((n.parse().ok()?, "cells")),
+        [a, b] => match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(n), Err(_)) => Some((n, b)),
+            (Err(_), Ok(n)) => Some((n, a)),
+            _ => None,
+        },
+        // anything else in the middle position means this is not a cell line
+        [n, area, name] if area.parse::<f64>().is_ok() || area == "-" => {
+            Some((n.parse().ok()?, name))
+        }
+        _ => None,
+    }
+}
+
+/// The per-cell-type lines follow the `cells` line and stop at the first line
+/// that is not one, which is how a library cell named like prose stays out.
 fn read_stat(block: &str) -> Stat {
     let mut st = Stat { cells: 0, counts: BTreeMap::new(), chip_area: None };
     let mut in_cells = false;
@@ -212,16 +207,7 @@ fn read_stat(block: &str) -> Stat {
             st.chip_area = rest.trim().parse::<f64>().ok();
         }
         let fields: Vec<&str> = t.split_whitespace().collect();
-        let counted = match fields.as_slice() {
-            [n, name] => n.parse::<u64>().ok().map(|n| (n, *name)),
-            // the middle field is the area, `-` for a cell the library does not
-            // price; anything else in that position means this is not a cell line
-            [n, area, name] if area.parse::<f64>().is_ok() || *area == "-" => {
-                n.parse::<u64>().ok().map(|n| (n, *name))
-            }
-            _ => None,
-        };
-        match counted {
+        match cell_line(&fields) {
             Some((n, "cells")) => {
                 st.cells = n;
                 in_cells = true;
@@ -243,10 +229,10 @@ fn parse(
     core: &str,
     variant: &str,
     library: Option<String>,
-) -> Result<SynthResult, String> {
+) -> Result<SynthResult> {
     let blocks: Vec<usize> = log.match_indices("=== cold_top ===").map(|(i, _)| i).collect();
     if blocks.is_empty() {
-        return Err("yosys produced no statistics for cold_top; see the log".to_string());
+        return Err(Error::NoStatistics);
     }
     // The generic mapping is the last block before `ltp` ran -- earlier ones
     // belong to `synth`'s own progress reports. The library mapping, when there
@@ -288,9 +274,7 @@ fn parse(
     let flops = counted.counts.iter().filter(|(n, _)| is_flop(n)).map(|(_, c)| *c).sum::<u64>();
     let area_um2 = mapped.as_ref().and_then(|m| m.chip_area);
     if library.is_some() && area_um2.is_none() {
-        return Err(
-            "synth/lib holds a liberty file but yosys reported no chip area; see the log".into()
-        );
+        return Err(Error::NoChipArea);
     }
 
     Ok(SynthResult {
@@ -350,7 +334,7 @@ fn default_ge(name: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
+    use crate::tree::Tree;
 
     /// A cores.toml with three gates priced and the rest left to the fallback.
     fn cfg() -> Config {
@@ -364,7 +348,7 @@ mod tests {
             "$_DFF_P_" = 5.0
             "#,
         )
-        .expect("test config parses")
+        .unwrap()
     }
 
     /// yosys's own progress stat, long before the mapping that counts.
@@ -416,6 +400,37 @@ Longest topological path in cold_top (length=91):
    Chip area for module '\\cold_top': 3212.068000
 ";
 
+    /// The same two blocks as yosys 0.33 writes them: a heading instead of a
+    /// table, the count on the right, and no area column at all -- the library
+    /// speaks only through `Chip area`. Ubuntu 24.04 ships this yosys, so this
+    /// is what CI reads.
+    const GENERIC_OLD: &str = "\
+=== cold_top ===
+
+   Number of wires:               1200
+   Number of processes:              0
+   Number of cells:                 17
+     $_AND_                          4
+     $_XOR_                          2
+     $_DFF_P_                        8
+     $_MUX_                          2
+     $scopeinfo                      1
+";
+
+    const MAPPED_OLD: &str = "\
+=== cold_top ===
+
+   Number of wires:              22000
+   Number of cells:                 20
+     $scopeinfo                      1
+     AND2_X1                        10
+     DFFR_X1                         6
+     XOR2_X1                         3
+
+   Area for cell type $scopeinfo is unknown!
+   Chip area for module '\\cold_top': 3212.068000
+";
+
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
     }
@@ -438,7 +453,7 @@ Longest topological path in cold_top (length=91):
         assert_eq!(st.counts.get("DFFR_X1"), Some(&6));
         // the middle column is an area, and `-` where the library has no price
         assert_eq!(st.counts.get("$scopeinfo"), Some(&1));
-        assert!(close(st.chip_area.expect("chip area"), 3212.068));
+        assert!(close(st.chip_area.unwrap(), 3212.068));
     }
 
     /// The cell list ends at the first line that is not a cell line. Without
@@ -458,9 +473,9 @@ Longest topological path in cold_top (length=91):
     }
 
     #[test]
-    fn parse_takes_the_last_generic_block_before_ltp() {
+    fn parse_takes_the_last_generic_block_before_ltp() -> Result<()> {
         let log = format!("{EARLY}{GENERIC}{LTP}{MAPPED}");
-        let r = parse(&log, &cfg(), "frost", "base", Some("nangate.lib".into())).expect("parses");
+        let r = parse(&log, &cfg(), "frost", "base", Some("nangate.lib".into()))?;
 
         assert_eq!(r.depth, 91);
         // 4*1.5 + 2*3.0 + 8*5.0 from the table, 2*2.33 for the unpriced $_MUX_.
@@ -470,25 +485,44 @@ Longest topological path in cold_top (length=91):
         // what the design is made of follows the library when there is one
         assert_eq!(r.cells, 20);
         assert_eq!(r.flops, 6);
-        assert!(close(r.area_um2.expect("square microns"), 3212.068));
+        assert!(close(r.area_um2.unwrap(), 3212.068));
         assert_eq!(r.library.as_deref(), Some("nangate.lib"));
+        Ok(())
+    }
+
+    /// The same log from an older yosys has to produce the same numbers, or the
+    /// area column is a zero on every machine that installed yosys from its
+    /// distribution rather than building it.
+    #[test]
+    fn parse_reads_the_older_yosys_layout_too() -> Result<()> {
+        let log = format!("{GENERIC_OLD}{LTP}{MAPPED_OLD}");
+        let r = parse(&log, &cfg(), "frost", "base", Some("nangate.lib".into()))?;
+
+        assert!(close(r.area_ge, 6.0 + 6.0 + 40.0 + 4.66), "area_ge was {}", r.area_ge);
+        assert_eq!(r.unknown_cells, vec!["$_MUX_".to_string()]);
+        assert_eq!(r.cells, 20);
+        assert_eq!(r.flops, 6);
+        assert!(close(r.area_um2.unwrap(), 3212.068));
+        assert_eq!(r.depth, 91);
+        Ok(())
     }
 
     #[test]
-    fn parse_without_a_library_counts_the_generic_gates() {
+    fn parse_without_a_library_counts_the_generic_gates() -> Result<()> {
         let log = format!("{EARLY}{GENERIC}{LTP}");
-        let r = parse(&log, &cfg(), "frost", "base", None).expect("parses");
+        let r = parse(&log, &cfg(), "frost", "base", None)?;
         assert_eq!(r.cells, 17);
         assert_eq!(r.flops, 8);
         assert_eq!(r.area_um2, None);
         assert_eq!(r.depth, 91);
+        Ok(())
     }
 
     #[test]
     fn parse_refuses_a_log_with_no_statistics() {
         let err = parse("yosys said nothing useful\n", &cfg(), "frost", "base", None)
             .expect_err("no cold_top block is an error");
-        assert!(err.contains("no statistics"), "{err}");
+        assert!(matches!(err, Error::NoStatistics), "{err}");
     }
 
     /// A liberty file that produced no chip area means the mapping did not
@@ -499,15 +533,16 @@ Longest topological path in cold_top (length=91):
         let log = format!("{GENERIC}{LTP}");
         let err = parse(&log, &cfg(), "frost", "base", Some("nangate.lib".into()))
             .expect_err("a library with no area is an error");
-        assert!(err.contains("no chip area"), "{err}");
+        assert!(matches!(err, Error::NoChipArea), "{err}");
     }
 
     /// yosys can die between `stat` and `ltp`. Depth zero prints as `-`.
     #[test]
-    fn parse_survives_a_log_that_never_reached_ltp() {
-        let r = parse(GENERIC, &cfg(), "frost", "base", None).expect("parses");
+    fn parse_survives_a_log_that_never_reached_ltp() -> Result<()> {
+        let r = parse(GENERIC, &cfg(), "frost", "base", None)?;
         assert_eq!(r.depth, 0);
         assert!(close(est_freq_mhz(r.depth, 0.030), 0.0));
+        Ok(())
     }
 
     #[test]
@@ -544,7 +579,7 @@ Longest topological path in cold_top (length=91):
 
     #[test]
     fn liberty_picks_one_file_and_tolerates_none() {
-        let t = TempDir::new("liberty");
+        let t = Tree::new();
         assert_eq!(liberty(t.path()), None, "no synth/lib at all");
         t.dir("synth/lib");
         assert_eq!(liberty(t.path()), None, "an empty synth/lib");

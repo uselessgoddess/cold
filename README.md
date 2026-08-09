@@ -131,7 +131,7 @@ rtl/          the cores. rtl/cold_defs.svh is shared; rtl/core/frost is one core
 sim/          the C++ testbench: memory, MMIO device, probe counters, JSON report
 sw/           bare-metal software: runtime, ISA tests, benchmarks, fetch scripts
 synth/        the yosys flow's inputs
-harness/      the `cold` command, in Rust, with three dependencies
+harness/      the `cold` command, in Rust: a library, and a CLI over it
 docs/         the documents above
 experiments/  scripts kept from investigations, reusable as examples
 build/        everything generated, and nothing else: `rm -rf build` is a clean

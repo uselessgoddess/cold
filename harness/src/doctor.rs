@@ -6,25 +6,153 @@
 //! twice, once in SystemVerilog and once in C++, and if the two ever drift the
 //! harness would keep running and quietly attribute cycles to the wrong event.
 //! That is precisely the failure a harness must not have.
+//!
+//! Nothing here prints: [`examine`] returns what it found and `cold doctor`
+//! lays it out, which is also what lets the tests read the answers.
 
+use std::collections::BTreeSet;
+use std::fmt;
 use std::path::Path;
 
 use crate::config::Config;
-use crate::toolchain;
+use crate::toolchain::Probe;
+use crate::{Error, Result, fs, sw, synth, toolchain};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Ok,
+    /// Not here, and not needed: the harness works without it and says so,
+    /// because what it measures differs when it is there.
+    Absent,
+    Broken,
+}
+
+impl fmt::Display for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            State::Ok => "ok",
+            State::Absent => "absent",
+            State::Broken => "BROKEN",
+        })
+    }
+}
 
 pub struct Check {
     pub name: String,
-    pub ok: bool,
+    pub state: State,
+    /// What was found, when finding it is the question: a command, a file, a
+    /// count of tests. Empty for a check that is about agreement instead.
+    pub found: String,
     pub detail: String,
 }
 
+impl Check {
+    pub fn ok(&self) -> bool {
+        self.state != State::Broken
+    }
+}
+
+/// Everything `cold doctor` has to say, in the two groups it says it in.
+pub struct Doctor {
+    pub tools: Vec<Check>,
+    pub repository: Vec<Check>,
+}
+
+impl Doctor {
+    pub fn healthy(&self) -> bool {
+        self.tools.iter().chain(&self.repository).all(Check::ok)
+    }
+}
+
+pub fn examine(root: &Path, cfg: &Config) -> Doctor {
+    let mut tools: Vec<Check> =
+        toolchain::probe_all(&root.join("build/doctor")).iter().map(tool).collect();
+    tools.extend(fetched(root));
+
+    let mut repository = vec![events_agree(root)];
+    repository.extend(cores_declare_contract(root, cfg));
+
+    Doctor { tools, repository }
+}
+
+fn tool(probe: &Probe) -> Check {
+    let state = match (probe.found.is_some(), probe.required) {
+        (true, _) => State::Ok,
+        (false, true) => State::Broken,
+        (false, false) => State::Absent,
+    };
+    // The version when it answered, the advice when there is any, and both when
+    // a tool answered `--version` and still failed its probe.
+    let detail = [probe.version.as_str(), probe.note.as_str()];
+    Check {
+        name: probe.tool.to_string(),
+        state,
+        found: probe.found.clone().unwrap_or_else(|| "-".into()),
+        detail: detail.iter().filter(|d| !d.is_empty()).copied().collect::<Vec<_>>().join("; "),
+    }
+}
+
+/// The pieces someone has to fetch. None of them is a failure -- the harness
+/// has to work in a fresh clone -- and every one of them changes what a run
+/// covers, so the doctor says which way it went instead of staying quiet.
+fn fetched(root: &Path) -> Vec<Check> {
+    let tests = sw::riscv_tests(root).unwrap_or_default();
+    let embench = sw::embench(root).unwrap_or_default();
+    let coremark = !sw::coremark(root).unwrap_or_default().is_empty();
+    let liberty = synth::liberty(root);
+    vec![
+        optional(
+            "riscv-tests",
+            (!tests.is_empty()).then(|| format!("{} tests", tests.len())),
+            "run by `cold test`; it brings Dhrystone too",
+            "sw/fetch-riscv-tests.sh adds the official suite",
+        ),
+        optional(
+            "coremark",
+            coremark.then(|| "2K performance run".into()),
+            "run by `cold bench` alongside sw/bench",
+            "sw/fetch-coremark.sh adds the benchmark everyone quotes",
+        ),
+        optional(
+            "embench",
+            (!embench.is_empty()).then(|| format!("{} benchmarks", embench.len())),
+            "run by `cold bench` as embench-<name>",
+            "sw/fetch-embench.sh adds eighteen small real workloads",
+        ),
+        optional(
+            "cell library",
+            liberty.map(|l| l.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+            "area in square microns",
+            "area in NAND2 equivalents; synth/fetch-liberty.sh adds one",
+        ),
+    ]
+}
+
+fn optional(name: &str, found: Option<String>, here: &str, elsewhere: &str) -> Check {
+    let (state, detail) = match found {
+        Some(_) => (State::Ok, here),
+        None => (State::Absent, elsewhere),
+    };
+    Check {
+        name: name.to_string(),
+        state,
+        found: found.unwrap_or_else(|| "-".into()),
+        detail: detail.to_string(),
+    }
+}
+
 fn check(name: impl Into<String>, ok: bool, detail: impl Into<String>) -> Check {
-    Check { name: name.into(), ok, detail: detail.into() }
+    Check {
+        name: name.into(),
+        state: if ok { State::Ok } else { State::Broken },
+        found: String::new(),
+        detail: detail.into(),
+    }
 }
 
 /// Bit index -> name, from the localparams in rtl/cold_defs.svh.
-fn rtl_events(path: &Path) -> Result<Vec<(usize, String)>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn rtl_events(path: &Path) -> Result<Vec<(usize, String)>> {
+    let text = fs::read(path)?;
     let mut out = Vec::new();
     for line in text.lines() {
         let t = line.trim();
@@ -34,37 +162,34 @@ fn rtl_events(path: &Path) -> Result<Vec<(usize, String)>, String> {
         if name == "count" {
             continue;
         }
-        let value = value.trim().trim_end_matches(';');
+        // `= 3;  // the pipeline was thrown away`
         let value = value.split("//").next().unwrap_or("").trim().trim_end_matches(';');
-        let Ok(idx) = value.parse::<usize>() else {
-            return Err(format!("cannot read the index of COLD_EV_{name} in {}", path.display()));
+        let Ok(index) = value.parse() else {
+            return Err(Error::BadEventIndex { path: path.to_path_buf(), name });
         };
-        out.push((idx, name));
+        out.push((index, name));
     }
     Ok(out)
 }
 
 /// Order of appearance in the kEvents table in sim/cold_events.h.
-fn sim_events(path: &Path) -> Result<Vec<(usize, String)>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+fn sim_events(path: &Path) -> Result<Vec<(usize, String)>> {
+    let text = fs::read(path)?;
     let mut out = Vec::new();
     for line in text.lines() {
-        let t = line.trim();
-        if !t.starts_with("{\"") {
-            continue;
-        }
-        let Some(name) = t[2..].split('"').next() else { continue };
+        let Some(rest) = line.trim().strip_prefix("{\"") else { continue };
+        let Some(name) = rest.split('"').next() else { continue };
         out.push((out.len(), name.to_string()));
     }
     Ok(out)
 }
 
 pub fn events_agree(root: &Path) -> Check {
-    let rtl_path = root.join("rtl/cold_defs.svh");
-    let sim_path = root.join("sim/cold_events.h");
-    let (rtl, sim) = match (rtl_events(&rtl_path), sim_events(&sim_path)) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => return check("probe event table", false, e),
+    let rtl = rtl_events(&root.join("rtl/cold_defs.svh"));
+    let sim = sim_events(&root.join("sim/cold_events.h"));
+    let (rtl, sim) = match (rtl, sim) {
+        (Ok(rtl), Ok(sim)) => (rtl, sim),
+        (Err(e), _) | (_, Err(e)) => return check("probe event table", false, e.to_string()),
     };
 
     if rtl.is_empty() || sim.is_empty() {
@@ -86,10 +211,8 @@ pub fn events_agree(root: &Path) -> Check {
             None => problems.push(format!("bit {i} ({name}) is missing from sim/cold_events.h")),
         }
     }
-    if sim.len() > rtl_sorted.len() {
-        for (_, name) in &sim[rtl_sorted.len()..] {
-            problems.push(format!("sim has an extra event `{name}` the rtl never sets"));
-        }
+    for (_, name) in sim.iter().skip(rtl_sorted.len()) {
+        problems.push(format!("sim has an extra event `{name}` the rtl never sets"));
     }
 
     if problems.is_empty() {
@@ -105,167 +228,59 @@ pub fn events_agree(root: &Path) -> Check {
 pub fn cores_declare_contract(root: &Path, cfg: &Config) -> Vec<Check> {
     let mut out = Vec::new();
     for core in &cfg.cores {
+        let name = format!("core {}", core.name);
         let sources = match core.sources(root) {
-            Ok(s) => s,
+            Ok(sources) => sources,
             Err(e) => {
-                out.push(check(format!("core {}", core.name), false, format!("{}: {e}", core.dir)));
+                out.push(check(name, false, e.to_string()));
                 continue;
             }
         };
-        let mut declares = false;
-        let mut params = std::collections::BTreeSet::new();
-        for s in &sources {
-            let Ok(text) = std::fs::read_to_string(s) else { continue };
-            for line in text.lines() {
-                let t = line.trim();
-                if t.starts_with("module cold_top") {
-                    declares = true;
-                }
-                if declares {
-                    if let Some(rest) = t.strip_prefix("parameter ") {
-                        if let Some(name) = rest.split('=').next() {
-                            if let Some(word) = name.split_whitespace().last() {
-                                params.insert(word.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            if declares {
-                // parameters only count if they are on cold_top itself
-                break;
-            }
-        }
 
-        if !declares {
-            out.push(check(
-                format!("core {}", core.name),
-                false,
-                format!("no `module cold_top` in {}", core.dir),
-            ));
+        let Some(params) = top_parameters(&sources) else {
+            out.push(check(name, false, format!("no `module cold_top` in {}", core.dir)));
             continue;
-        }
+        };
+        let unknown: Vec<String> = core
+            .variants
+            .iter()
+            .flat_map(|v| v.params.keys().map(move |k| (v, k)))
+            .filter(|(_, k)| !params.contains(*k))
+            .map(|(v, k)| format!("{}/{}: no parameter `{k}` on cold_top", core.name, v.name))
+            .collect();
 
-        let mut bad = Vec::new();
-        for v in &core.variants {
-            for k in v.params.keys() {
-                if !params.contains(k) {
-                    bad.push(format!("{}/{}: no parameter `{k}` on cold_top", core.name, v.name));
-                }
-            }
-        }
-        if bad.is_empty() {
-            out.push(check(
-                format!("core {}", core.name),
+        out.push(match unknown.is_empty() {
+            true => check(
+                name,
                 true,
                 format!("{} variants, {} parameters", core.variants.len(), params.len()),
-            ));
-        } else {
-            out.push(check(format!("core {}", core.name), false, bad.join("; ")));
-        }
+            ),
+            false => check(name, false, unknown.join("; ")),
+        });
     }
     out
 }
 
-pub fn run(root: &Path, cfg: &Config) -> bool {
-    let tmp = root.join("build/doctor");
-    println!("tools");
-    let mut ok = true;
-    for p in toolchain::probe_all(&tmp) {
-        ok &= p.ok();
-        let mark = match (p.found.is_some(), p.required) {
-            (true, _) => "ok",
-            (false, true) => "MISSING",
-            (false, false) => "absent",
-        };
-        let found = p.found.clone().unwrap_or_default();
-        let detail = if p.version.is_empty() { p.note.clone() } else { p.version.clone() };
-        println!("  {mark:<8} {:<18} {found:<24} {detail}", p.tool);
-        if p.found.is_none() && !p.note.is_empty() && !p.version.is_empty() {
-            println!("  {:<8} {:<18} {}", "", "", p.note);
+/// The parameters `cold_top` declares, or `None` if no source declares it.
+/// Only the file that has the module counts: another module's parameters are
+/// not the contract, and a variant cannot set them.
+fn top_parameters(sources: &[std::path::PathBuf]) -> Option<BTreeSet<String>> {
+    for source in sources {
+        let Ok(text) = fs::read(source) else { continue };
+        let mut lines =
+            text.lines().map(str::trim).skip_while(|l| !l.starts_with("module cold_top"));
+        if lines.next().is_none() {
+            continue;
         }
-    }
-
-    // Also optional, also never a failure, and also worth saying: without it
-    // `cold test` only runs the tests we wrote for ourselves.
-    let rvt = crate::sw::riscv_tests(root).unwrap_or_default();
-    if rvt.is_empty() {
-        println!(
-            "  {:<8} {:<18} {:<24} sw/fetch-riscv-tests.sh adds the official suite",
-            "absent", "riscv-tests", "-"
-        );
-    } else {
-        println!(
-            "  {:<8} {:<18} {:<24} run by `cold test`; it brings Dhrystone too",
-            "ok",
-            "riscv-tests",
-            format!("{} tests", rvt.len())
+        return Some(
+            lines
+                .filter_map(|l| l.strip_prefix("parameter "))
+                .filter_map(|rest| rest.split('=').next()?.split_whitespace().last())
+                .map(str::to_string)
+                .collect(),
         );
     }
-
-    // Same again for the one benchmark in here that came from outside.
-    if crate::sw::coremark(root).unwrap_or_default().is_empty() {
-        println!(
-            "  {:<8} {:<18} {:<24} sw/fetch-coremark.sh adds the benchmark everyone quotes",
-            "absent", "coremark", "-"
-        );
-    } else {
-        println!(
-            "  {:<8} {:<18} {:<24} run by `cold bench` alongside sw/bench",
-            "ok", "coremark", "2K performance run"
-        );
-    }
-
-    // And the suite that is a suite, which is the one worth having when an idea
-    // is supposed to help everything rather than one loop.
-    let emb = crate::sw::embench(root).unwrap_or_default();
-    if emb.is_empty() {
-        println!(
-            "  {:<8} {:<18} {:<24} sw/fetch-embench.sh adds eighteen small real workloads",
-            "absent", "embench", "-"
-        );
-    } else {
-        println!(
-            "  {:<8} {:<18} {:<24} run by `cold bench` as embench-<name>",
-            "ok",
-            "embench",
-            format!("{} benchmarks", emb.len())
-        );
-    }
-
-    // Optional, and never a failure: the harness reports area either way, in
-    // different units. Worth saying which, since the number moves when it changes.
-    match crate::synth::liberty(root) {
-        Some(l) => println!(
-            "  {:<8} {:<18} {:<24} area in square microns",
-            "ok",
-            "cell library",
-            l.file_name().unwrap_or_default().to_string_lossy()
-        ),
-        None => println!(
-            "  {:<8} {:<18} {:<24} area in NAND2 equivalents; synth/fetch-liberty.sh adds one",
-            "absent", "cell library", "-"
-        ),
-    }
-
-    println!("\nrepository");
-    let mut checks = vec![events_agree(root)];
-    checks.extend(cores_declare_contract(root, cfg));
-    for c in &checks {
-        let mark = if c.ok { "ok" } else { "BROKEN" };
-        if !c.ok {
-            ok = false;
-        }
-        println!("  {mark:<8} {:<18} {}", c.name, c.detail);
-    }
-
-    println!();
-    if ok {
-        println!("everything the harness needs is here.");
-    } else {
-        println!("fix the lines above before trusting a number out of this harness.");
-    }
-    ok
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -280,7 +295,7 @@ pub fn run(root: &Path, cfg: &Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
+    use crate::tree::Tree;
 
     const RTL: &str = "\
 `ifndef COLD_DEFS_SVH
@@ -299,44 +314,41 @@ static const Event kEvents[] = {
 };
 ";
 
-    fn root_with(rtl: &str, sim: &str) -> TempDir {
-        let t = TempDir::new("doctor");
+    fn root_with(rtl: &str, sim: &str) -> Tree {
+        let t = Tree::new();
         t.write("rtl/cold_defs.svh", rtl);
         t.write("sim/cold_events.h", sim);
         t
     }
 
     #[test]
-    fn rtl_events_read_indices_past_the_comments() {
+    fn rtl_events_read_indices_past_the_comments() -> Result<()> {
         let t = root_with(RTL, SIM);
-        let ev = rtl_events(&t.path().join("rtl/cold_defs.svh")).expect("parses");
+        let events = rtl_events(&t.path().join("rtl/cold_defs.svh"))?;
         assert_eq!(
-            ev,
-            vec![
-                (0, "imem_req".to_string()),
-                (1, "dmem_req".to_string()),
-                (2, "flush".to_string())
-            ]
+            events,
+            [(0, "imem_req".to_string()), (1, "dmem_req".to_string()), (2, "flush".to_string())]
         );
         // COUNT is the width of the vector, not an event
-        assert!(!ev.iter().any(|(_, n)| n == "count"));
+        assert!(!events.iter().any(|(_, n)| n == "count"));
+        Ok(())
     }
 
     #[test]
-    fn sim_events_are_read_in_order() {
+    fn sim_events_are_read_in_order() -> Result<()> {
         let t = root_with(RTL, SIM);
-        let ev = sim_events(&t.path().join("sim/cold_events.h")).expect("parses");
+        let events = sim_events(&t.path().join("sim/cold_events.h"))?;
         assert_eq!(
-            ev.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            events.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
             ["imem_req", "dmem_req", "flush"]
         );
+        Ok(())
     }
 
     #[test]
     fn agreeing_tables_pass() {
-        let t = root_with(RTL, SIM);
-        let c = events_agree(t.path());
-        assert!(c.ok, "{}", c.detail);
+        let c = events_agree(root_with(RTL, SIM).path());
+        assert!(c.ok(), "{}", c.detail);
         assert!(c.detail.contains('3'), "{}", c.detail);
     }
 
@@ -356,7 +368,7 @@ localparam int COLD_EV_COUNT    = 4;
             SIM,
         );
         let c = events_agree(t.path());
-        assert!(!c.ok);
+        assert!(!c.ok());
         assert!(c.detail.contains("rtl says stall, sim says dmem_req"), "{}", c.detail);
     }
 
@@ -364,7 +376,7 @@ localparam int COLD_EV_COUNT    = 4;
     fn an_event_only_the_simulator_knows_is_caught() {
         let sim = SIM.replace("};", "    {\"branch\", \"branches\"},\n};");
         let c = events_agree(root_with(RTL, &sim).path());
-        assert!(!c.ok);
+        assert!(!c.ok());
         assert!(c.detail.contains("extra event `branch`"), "{}", c.detail);
     }
 
@@ -375,7 +387,7 @@ localparam int COLD_EV_COUNT    = 4;
             "COLD_EV_BRANCH   = 3;\nlocalparam int COLD_EV_COUNT = 4",
         );
         let c = events_agree(root_with(&rtl, SIM).path());
-        assert!(!c.ok);
+        assert!(!c.ok());
         assert!(c.detail.contains("missing from sim"), "{}", c.detail);
     }
 
@@ -383,21 +395,19 @@ localparam int COLD_EV_COUNT    = 4;
     fn a_gap_in_the_rtl_indices_is_caught() {
         let rtl = RTL.replace("COLD_EV_FLUSH    = 2", "COLD_EV_FLUSH    = 7");
         let c = events_agree(root_with(&rtl, SIM).path());
-        assert!(!c.ok);
+        assert!(!c.ok());
         assert!(c.detail.contains("out of order or duplicated"), "{}", c.detail);
     }
 
     #[test]
     fn a_missing_table_is_a_failure_rather_than_a_pass() {
-        let t = TempDir::new("doctor-empty");
-        let c = events_agree(t.path());
-        assert!(!c.ok);
+        assert!(!events_agree(Tree::new().path()).ok());
     }
 
     // ---- the core contract ------------------------------------------------
 
-    fn cfg(toml_text: &str) -> Config {
-        toml::from_str(toml_text).expect("test config parses")
+    fn cfg(text: &str) -> Config {
+        toml::from_str(text).unwrap()
     }
 
     const CORES: &str = r#"
@@ -424,11 +434,11 @@ endmodule
 
     #[test]
     fn a_core_that_presents_the_contract_passes() {
-        let t = TempDir::new("contract");
+        let t = Tree::new();
         t.write("rtl/frost/cold_top.sv", TOP);
         let checks = cores_declare_contract(t.path(), &cfg(CORES));
         assert_eq!(checks.len(), 1);
-        assert!(checks[0].ok, "{}", checks[0].detail);
+        assert!(checks[0].ok(), "{}", checks[0].detail);
         assert!(checks[0].detail.contains("2 variants"), "{}", checks[0].detail);
     }
 
@@ -436,28 +446,27 @@ endmodule
     /// into a sweep, as "no such parameter".
     #[test]
     fn a_variant_that_sets_a_parameter_nobody_declares_is_caught() {
-        let t = TempDir::new("contract-typo");
+        let t = Tree::new();
         t.write("rtl/frost/cold_top.sv", TOP);
         let bad = CORES.replace("FETCH_WIDTH = 2", "FETCH_WIDHT = 2");
         let checks = cores_declare_contract(t.path(), &cfg(&bad));
-        assert!(!checks[0].ok);
+        assert!(!checks[0].ok());
         assert!(checks[0].detail.contains("no parameter `FETCH_WIDHT`"), "{}", checks[0].detail);
     }
 
     #[test]
     fn a_core_without_cold_top_is_caught() {
-        let t = TempDir::new("contract-notop");
+        let t = Tree::new();
         t.write("rtl/frost/something.sv", "module something; endmodule\n");
         let checks = cores_declare_contract(t.path(), &cfg(CORES));
-        assert!(!checks[0].ok);
+        assert!(!checks[0].ok());
         assert!(checks[0].detail.contains("no `module cold_top`"), "{}", checks[0].detail);
     }
 
     #[test]
     fn a_core_whose_directory_is_missing_is_caught() {
-        let t = TempDir::new("contract-nodir");
-        let checks = cores_declare_contract(t.path(), &cfg(CORES));
-        assert!(!checks[0].ok);
+        let checks = cores_declare_contract(Tree::new().path(), &cfg(CORES));
+        assert!(!checks[0].ok());
         assert!(checks[0].detail.contains("rtl/frost"), "{}", checks[0].detail);
     }
 }
