@@ -144,3 +144,73 @@ pub enum Command {
     /// remove build/
     Clean,
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+//
+// What is worth pinning here is the grammar, not clap: that a global really is
+// global, that `-V` still means a variant, and that a list splits where a
+// person expects it to. `debug_assert` is the one that earns its place -- clap
+// checks the whole command for contradictions, and it does it at test time
+// instead of the first time someone runs the binary.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).unwrap()
+    }
+
+    #[test]
+    fn the_command_is_self_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    /// `-V` is a variant, not a version. Every line of the CI says so.
+    #[test]
+    fn short_v_selects_variants() {
+        assert_eq!(parse(&["cold", "test", "-V", "base"]).options.variants, ["base"]);
+    }
+
+    #[test]
+    fn an_option_reads_the_same_on_either_side_of_the_command() {
+        let before = parse(&["cold", "-V", "all", "bench"]).options;
+        let after = parse(&["cold", "bench", "-V", "all"]).options;
+        assert_eq!(before.variants, after.variants);
+    }
+
+    #[test]
+    fn variants_split_on_commas_and_accumulate() {
+        let o = parse(&["cold", "bench", "-V", "base,slowmd", "-V", "nomuldiv"]).options;
+        assert_eq!(o.variants, ["base", "slowmd", "nomuldiv"]);
+    }
+
+    #[test]
+    fn programs_after_a_command_are_the_programs_to_run() {
+        let Command::Test { programs } = parse(&["cold", "test", "hello", "shift"]).command else {
+            panic!("test parsed as another command");
+        };
+        assert_eq!(programs, ["hello", "shift"]);
+    }
+
+    /// A waveform is a property of one run, so it is not offered anywhere it
+    /// could not be honoured.
+    #[test]
+    fn only_run_takes_a_waveform() {
+        assert!(Cli::try_parse_from(["cold", "run", "a.elf", "--vcd", "a.vcd"]).is_ok());
+        assert!(Cli::try_parse_from(["cold", "bench", "--vcd", "a.vcd"]).is_err());
+    }
+
+    #[test]
+    fn a_command_is_required() {
+        assert!(Cli::try_parse_from(["cold"]).is_err());
+    }
+
+    #[test]
+    fn optimisation_defaults_to_o2() {
+        assert_eq!(parse(&["cold", "bench"]).options.opt, "O2");
+    }
+}

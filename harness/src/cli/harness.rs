@@ -123,7 +123,10 @@ impl Harness {
         suite: Suite,
         wanted: &[String],
     ) -> Result<Built> {
-        let sw = SwBuilder::new(tc, &self.root, isa, &self.options.opt, self.options.verbose);
+        // `--opt O3` and `--opt -O3` are the same request; the builder writes
+        // the dash, and typing it twice should not produce `--O3`.
+        let opt = self.options.opt.trim_start_matches('-');
+        let sw = SwBuilder::new(tc, &self.root, isa, opt, self.options.verbose);
         let mut built = Built::default();
         for prog in self.programs(suite)? {
             if !wanted.is_empty() && !wanted.contains(&prog.name) {
