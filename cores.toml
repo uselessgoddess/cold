@@ -101,7 +101,7 @@ pj_per_flush     = 3.0
 
 [[core]]
 name        = "frost"
-description = "five-stage in-order RV32IM_Zicsr, the baseline to beat"
+desc        = "five-stage in-order RV32IM_Zicsr, the baseline to beat"
 dir         = "rtl/core/frost"
 
   # Tests this core does not claim to pass. `cold test` prints the name and the
@@ -111,51 +111,51 @@ dir         = "rtl/core/frost"
 
   [[core.variant]]
   name        = "base"
-  description = "the default configuration"
+  desc        = "the default configuration"
   default     = true
 
   [[core.variant]]
   name        = "noforward"
-  description = "no bypass network: every dependent instruction interlocks"
+  desc        = "no bypass network: every dependent instruction interlocks"
   params      = { FORWARDING = 0 }
 
   [[core.variant]]
   name        = "nopred"
-  description = "branches always predicted not-taken"
+  desc        = "branches always predicted not-taken"
   params      = { BRANCH_PRED = 0 }
 
   [[core.variant]]
   name        = "bimodal"
-  description = "two-bit saturating counters instead of one bit"
+  desc        = "two-bit saturating counters instead of one bit"
   params      = { BRANCH_PRED = 2 }
 
   [[core.variant]]
   name        = "bht256"
-  description = "bimodal with sixteen times the history table"
+  desc        = "bimodal with sixteen times the history table"
   params      = { BRANCH_PRED = 2, BHT_BITS = 8 }
 
   [[core.variant]]
   name        = "credits1"
-  description = "one instruction fetch in flight: the fetch unit starves decode"
+  desc        = "one instruction fetch in flight: the fetch unit starves decode"
   params      = { FETCH_CREDITS = 1 }
 
   [[core.variant]]
   name        = "credits8"
-  description = "eight instruction fetches in flight"
+  desc        = "eight instruction fetches in flight"
   params      = { FETCH_CREDITS = 8 }
 
   [[core.variant]]
   name        = "slowmd"
-  description = "one bit per cycle of multiply: small, and very slow"
+  desc        = "one bit per cycle of multiply: small, and very slow"
   params      = { MUL_BITS = 1, DIV_BITS = 1 }
 
   [[core.variant]]
   name        = "fastmd"
-  description = "single-cycle multiply, four bits per cycle of divide"
+  desc        = "single-cycle multiply, four bits per cycle of divide"
   params      = { MUL_BITS = 32, DIV_BITS = 4 }
 
   [[core.variant]]
   name        = "nomuldiv"
-  description = "no M extension at all; the software multiplies in a loop"
+  desc        = "no M extension at all; the software multiplies in a loop"
   params      = { MULDIV = 0 }
   isa         = "rv32i"

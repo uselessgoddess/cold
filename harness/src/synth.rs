@@ -14,12 +14,15 @@
 //! of gate equivalents from cores.toml. Depth is measured the same way either
 //! way, so the two setups disagree about area and agree about frequency.
 
-use crate::config::{Config, Core, Variant};
-use crate::sw::pretty;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, Core, Variant};
+use crate::sw::pretty;
 
 /// The gate set abc maps to. A richer set than plain NAND/NOR is closer to
 /// what a real standard cell library offers, and stops a 32-bit multiplier
@@ -56,11 +59,7 @@ impl SynthResult {
         self.area_ge / 1000.0
     }
     pub fn ns_per_cycle(&self) -> f64 {
-        if self.est_freq_mhz > 0.0 {
-            1000.0 / self.est_freq_mhz
-        } else {
-            0.0
-        }
+        if self.est_freq_mhz > 0.0 { 1000.0 / self.est_freq_mhz } else { 0.0 }
     }
 }
 
@@ -108,8 +107,8 @@ pub fn synth(
     let lib_name: Option<String> =
         lib.as_ref().map(|l| l.file_name().unwrap_or_default().to_string_lossy().into());
     if !force && !stale(&json, &sources, root) {
-        if let Ok(text) = std::fs::read_to_string(&json) {
-            if let Ok(r) = serde_json::from_str::<SynthResult>(&text) {
+        if let Ok(text) = fs::read_to_string(&json) {
+            if let Ok(r) = json::from_str::<SynthResult>(&text) {
                 // Adding or removing a library changes the answer, and neither
                 // touches a source file, so mtimes alone would not notice.
                 if r.library == lib_name {
@@ -179,8 +178,8 @@ pub fn synth(
     let mut result = parse(&log, cfg, &core.name, &variant.name, lib_name)?;
     result.est_freq_mhz = est_freq_mhz(result.depth, cfg.synth.ns_per_level);
 
-    let text = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
-    std::fs::write(&json, text).map_err(|e| format!("{}: {e}", json.display()))?;
+    let text = json::to_string_pretty(&result).map_err(|e| e.to_string())?;
+    fs::write(&json, text).map_err(|e| format!("{}: {e}", json.display()))?;
     Ok(result)
 }
 
@@ -189,11 +188,7 @@ pub fn synth(
 /// cores.toml. A design with no depth -- yosys never reached `ltp` -- gets zero,
 /// which every table prints as `-` rather than as a suspiciously round number.
 fn est_freq_mhz(depth: u64, ns_per_level: f64) -> f64 {
-    if depth > 0 && ns_per_level > 0.0 {
-        1000.0 / (depth as f64 * ns_per_level)
-    } else {
-        0.0
-    }
+    if depth > 0 && ns_per_level > 0.0 { 1000.0 / (depth as f64 * ns_per_level) } else { 0.0 }
 }
 
 /// One `stat` block: how many cells of each type, and what the library says

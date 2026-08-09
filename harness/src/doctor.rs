@@ -7,9 +7,10 @@
 //! harness would keep running and quietly attribute cycles to the wrong event.
 //! That is precisely the failure a harness must not have.
 
+use std::path::Path;
+
 use crate::config::Config;
 use crate::toolchain;
-use std::path::Path;
 
 pub struct Check {
     pub name: String,

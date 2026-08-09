@@ -145,11 +145,7 @@ fn display_width(s: &str) -> usize {
 
 fn pad(s: &str, w: usize, left: bool) -> String {
     let pad = w.saturating_sub(display_width(s));
-    if left {
-        format!("{s}{}", " ".repeat(pad))
-    } else {
-        format!("{}{s}", " ".repeat(pad))
-    }
+    if left { format!("{s}{}", " ".repeat(pad)) } else { format!("{}{s}", " ".repeat(pad)) }
 }
 
 // ---------------------------------------------------------------------------
@@ -175,11 +171,7 @@ pub fn ratio(value: f64, base: f64) -> String {
         return "-".into();
     }
     let r = base / value;
-    if (r - 1.0).abs() < 0.0005 {
-        "=".into()
-    } else {
-        format!("{r:.3}x")
-    }
+    if (r - 1.0).abs() < 0.0005 { "=".into() } else { format!("{r:.3}x") }
 }
 
 pub fn si_time(ns: f64) -> String {
@@ -218,9 +210,10 @@ pub const MODEL_FOOTNOTE: &str = "counted: cycles, instret, ipc.  synthesised: a
 // ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::synth::SynthResult;
-    use std::collections::BTreeMap;
 
     fn counters(cycles: u64, instret: u64, events: &[(&str, u64)]) -> Counters {
         Counters {

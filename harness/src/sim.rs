@@ -4,12 +4,16 @@
 //! build/sim/. Verilating frost takes a couple of seconds, so a sweep over ten
 //! variants pays that once and then runs at a few megahertz.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Deserialize;
+
+use crate::Result;
 use crate::config::{Config, Core, Variant};
 use crate::sw::pretty;
 use crate::toolchain::Toolchain;
-use serde::Deserialize;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub struct SimBuilder<'a> {
     pub tc: &'a Toolchain,
@@ -45,10 +49,10 @@ impl<'a> SimBuilder<'a> {
         })
     }
 
-    pub fn build(&self, core: &Core, variant: &Variant) -> Result<PathBuf, String> {
-        let sources = core.sources(&self.root).map_err(|e| format!("{}: {e}", core.dir))?;
+    pub fn build(&self, core: &Core, variant: &Variant) -> Result<PathBuf> {
+        let sources = core.sources(&self.root)?;
         if sources.is_empty() {
-            return Err(format!("core `{}` has no .sv files in {}", core.name, core.dir));
+            return Err(anyhow::anyhow!("core `{}` has no .sv files in {}", core.name, core.dir));
         }
         let bin = self.binary(core, variant);
         if !self.stale(core, variant, &sources) {
@@ -56,7 +60,7 @@ impl<'a> SimBuilder<'a> {
         }
 
         let dir = self.dir(core, variant);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir)?;
 
         let mut cflags = format!("-O2 -std=c++17 -I{}", self.root.join("sim").display());
         if self.trace {
@@ -85,9 +89,9 @@ impl<'a> SimBuilder<'a> {
         if self.verbose {
             eprintln!("+ {}", pretty(&cmd));
         }
-        let out = cmd.output().map_err(|e| format!("{}: {e}", self.tc.verilator))?;
+        let out = cmd.output()?;
         if !out.status.success() {
-            return Err(format!(
+            return Err(anyhow::anyhow!(
                 "verilating {}/{} failed:\n{}{}",
                 core.name,
                 variant.name,
@@ -248,8 +252,8 @@ impl Counters {
 
 impl Report {
     pub fn load(path: &Path) -> Result<Report, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The numbers a benchmark actually wants compared: the region of interest

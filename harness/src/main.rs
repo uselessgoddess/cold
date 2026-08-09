@@ -1,275 +1,55 @@
-//! cold -- a harness for experimenting with CPU core ideas.
-//!
-//! The whole point is that trying an idea should be one command and reading
-//! the result should be one table. Everything else here is in service of that:
-//!
-//!   cold doctor              is this machine able to produce a trustworthy number
-//!   cold build               software and simulators
-//!   cold test                does the core still obey the ISA
-//!   cold bench               what does it cost
-//!   cold synth               what does it cost in gates
-//!   cold compare a b c       the table that answers "did my idea help"
-//!   cold run prog.elf        one program, with a waveform if you want one
-//!   cold list                what cores and variants exist
-//!   cold clean
+mod cli;
 
-mod config;
-mod doctor;
-mod report;
-mod sim;
-mod sw;
-mod synth;
-#[cfg(test)]
-mod testutil;
-mod toolchain;
-
-use config::{Config, Core, Variant};
-use report::{num, ratio, si_energy, si_time, Table, MODEL_FOOTNOTE};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-const USAGE: &str = "\
-cold -- a harness for experimenting with CPU core ideas
+use cli::{Args, Harness, Cli, args, harness};
+use cold::Result;
+use cold::prelude::*;
 
-usage: cold <command> [options]
+fn main() -> Result<()> {
+    use args::{Args, Command};
+    use clap::Parser as _;
 
-commands:
-  doctor                   check the toolchain and this repository's invariants
-  list                     the cores and variants in cores.toml
-  build                    build the software and the simulators
-  test [name...]           run the test programs; the ISA conformance gate
-  bench [name...]          run the benchmarks and report cycles, time and energy
-  synth                    map the design to gates and report area and depth
-  compare <variant>...     one table, every metric, every variant side by side
-  run <program.elf>        one program on one variant
-  dis <program.elf>        disassemble a built program
-  clean                    remove build/
+    let Cli { command, args } = Cli::parse();
+    
+    let harness = Harnes
 
-selection (accepted by build, test, bench, synth, compare, run):
-  -c, --core NAME          which core             (default: every core)
-  -V, --variant NAME       which variant, comma separated, or `all`
-                           (default: the one marked default = true)
-
-options:
-  -j, --jobs N             how many simulators or syntheses at once
-      --imem-latency N     cycles for an instruction fetch     (default: cores.toml)
-      --dmem-latency N     cycles for a data access
-      --max-cycles N       give up after this many cycles
-      --opt LEVEL          software optimisation level, e.g. O2, Os
-      --trace              build simulators with waveform support
-      --vcd FILE           write a waveform (implies --trace, `run` only)
-      --commit-log FILE    write a retired-instruction log (`run` only)
-      --json DIR           also write the raw JSON reports here
-      --events             also print the probe counters -- stalls, branches,
-                           mispredicts (bench, compare and run)
-      --no-synth           skip the area/frequency/energy columns
-  -f, --force              rebuild and re-synthesise even if nothing changed
-  -v, --verbose            print every command
-  -h, --help               this
-";
-
-fn main() {
-    let code = match real_main() {
-        Ok(ok) => {
-            if ok {
-                0
-            } else {
-                1
-            }
-        }
-        Err(e) => {
-            eprintln!("cold: {e}");
-            2
-        }
-    };
-    std::process::exit(code);
-}
-
-#[derive(Default)]
-struct Args {
-    command: String,
-    positional: Vec<String>,
-    core: Option<String>,
-    variants: Option<String>,
-    jobs: Option<usize>,
-    imem_latency: Option<u32>,
-    dmem_latency: Option<u32>,
-    max_cycles: Option<u64>,
-    opt: Option<String>,
-    trace: bool,
-    vcd: Option<PathBuf>,
-    commit_log: Option<PathBuf>,
-    json_dir: Option<PathBuf>,
-    events: bool,
-    no_synth: bool,
-    force: bool,
-    verbose: bool,
-}
-
-fn parse_args() -> Result<Option<Args>, String> {
-    let mut a = Args::default();
-    let mut it = std::env::args().skip(1).peekable();
-    let next = |it: &mut std::iter::Peekable<_>, flag: &str| -> Result<String, String> {
-        let it: &mut std::iter::Peekable<std::iter::Skip<std::env::Args>> = it;
-        it.next().ok_or_else(|| format!("{flag} needs a value"))
-    };
-
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{USAGE}");
-                return Ok(None);
-            }
-            "-c" | "--core" => a.core = Some(next(&mut it, "--core")?),
-            "-V" | "--variant" => a.variants = Some(next(&mut it, "--variant")?),
-            "-j" | "--jobs" => {
-                a.jobs =
-                    Some(next(&mut it, "--jobs")?.parse().map_err(|_| "--jobs wants a number")?)
-            }
-            "--imem-latency" => {
-                a.imem_latency = Some(
-                    next(&mut it, "--imem-latency")?
-                        .parse()
-                        .map_err(|_| "--imem-latency wants a number")?,
-                )
-            }
-            "--dmem-latency" => {
-                a.dmem_latency = Some(
-                    next(&mut it, "--dmem-latency")?
-                        .parse()
-                        .map_err(|_| "--dmem-latency wants a number")?,
-                )
-            }
-            "--max-cycles" => {
-                a.max_cycles = Some(
-                    next(&mut it, "--max-cycles")?
-                        .parse()
-                        .map_err(|_| "--max-cycles wants a number")?,
-                )
-            }
-            "--opt" => a.opt = Some(next(&mut it, "--opt")?.trim_start_matches('-').to_string()),
-            "--trace" => a.trace = true,
-            "--vcd" => {
-                a.vcd = Some(PathBuf::from(next(&mut it, "--vcd")?));
-                a.trace = true;
-            }
-            "--commit-log" => a.commit_log = Some(PathBuf::from(next(&mut it, "--commit-log")?)),
-            "--json" => a.json_dir = Some(PathBuf::from(next(&mut it, "--json")?)),
-            "--events" => a.events = true,
-            "--no-synth" => a.no_synth = true,
-            "-f" | "--force" => a.force = true,
-            "-v" | "--verbose" => a.verbose = true,
-            s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s}")),
-            s => {
-                if a.command.is_empty() {
-                    a.command = s.to_string();
-                } else {
-                    a.positional.push(s.to_string());
-                }
-            }
-        }
-    }
-    if a.command.is_empty() {
-        print!("{USAGE}");
-        return Ok(None);
-    }
-    Ok(Some(a))
-}
-
-fn real_main() -> Result<bool, String> {
-    let Some(args) = parse_args()? else { return Ok(true) };
-    let root = toolchain::find_root()?;
-    let cfg = Config::load(&root.join("cores.toml"))?;
-
-    match args.command.as_str() {
-        "doctor" => Ok(doctor::run(&root, &cfg)),
-        "list" => {
-            cmd_list(&cfg);
+    let result = match command {
+        Command::Doctor => Ok(doctor::run(&root, &cfg)),
+        Command::List => {
+            harness::list(&cfg);
             Ok(true)
         }
-        "clean" => {
+        Command::Clean => {
             let build = root.join("build");
             if build.exists() {
-                std::fs::remove_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
+                fs::remove_dir_all(&build)?;
                 println!("removed {}", build.display());
             }
             Ok(true)
         }
-        "build" => cmd_build(&root, &cfg, &args),
-        "test" => cmd_run_suite(&root, &cfg, &args, "tests"),
-        "bench" => cmd_run_suite(&root, &cfg, &args, "bench"),
-        "synth" => cmd_synth(&root, &cfg, &args),
-        "compare" => cmd_compare(&root, &cfg, &args),
-        "run" => cmd_run_one(&root, &cfg, &args),
-        "dis" => cmd_dis(&root, &args),
-        other => Err(format!("unknown command `{other}`; try `cold --help`")),
-    }
+        Command::Build { names } => harness::build(&root, &cfg, &args, &names),
+        Command::Test { names } => harness::run_suite(&root, &cfg, &args, "tests", &names),
+        Command::Bench { names } => harness::run_suite(&root, &cfg, &args, "bench", &names),
+        Command::Synth => cmd_synth(&root, &cfg, &args),
+        Command::Compare { variants } => cmd_compare(&root, &cfg, &args),
+        Command::Run { program } => cmd_run_one(&root, &cfg, &args),
+        Command::Dis { program } => cmd_dis(&root, &args),
+    }?;
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Selection
 // ---------------------------------------------------------------------------
 
-/// The (core, variant) pairs a command should act on.
-fn select<'a>(cfg: &'a Config, args: &Args) -> Result<Vec<(&'a Core, &'a Variant)>, String> {
-    let cores: Vec<&Core> = match &args.core {
-        Some(name) => {
-            vec![cfg.core(name).ok_or_else(|| format!("no core named `{name}` in cores.toml"))?]
-        }
-        None => cfg.cores.iter().collect(),
-    };
-    if cores.is_empty() {
-        return Err("cores.toml lists no cores".into());
-    }
-
-    let mut out = Vec::new();
-    for core in cores {
-        match args.variants.as_deref() {
-            None => {
-                let v = core
-                    .default_variant()
-                    .ok_or_else(|| format!("core `{}` has no variants", core.name))?;
-                out.push((core, v));
-            }
-            Some("all") => out.extend(core.variants.iter().map(|v| (core, v))),
-            Some(list) => {
-                for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let v = core.variant(name).ok_or_else(|| {
-                        format!("core `{}` has no variant `{name}`; try `cold list`", core.name)
-                    })?;
-                    out.push((core, v));
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn jobs(args: &Args) -> usize {
-    args.jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
-}
-
 // ---------------------------------------------------------------------------
 // list
 // ---------------------------------------------------------------------------
-
-fn cmd_list(cfg: &Config) {
-    for core in &cfg.cores {
-        println!("{}  {}", core.name, core.description);
-        let mut t = Table::new(&["variant", "isa", "parameters", "description"]).left_align_all();
-        for v in &core.variants {
-            let params = if v.params.is_empty() {
-                "-".to_string()
-            } else {
-                v.params.iter().map(|(k, val)| format!("{k}={val}")).collect::<Vec<_>>().join(" ")
-            };
-            let name = if v.default { format!("{} *", v.name) } else { v.name.clone() };
-            t.row(&[name, v.isa.clone(), params, v.description.clone()]);
-        }
-        t.print();
-        println!("\n* the default; pass -V NAME or -V all to widen the selection");
-    }
-}
 
 // ---------------------------------------------------------------------------
 // build
@@ -287,140 +67,12 @@ struct Built {
 /// has been fetched. Keeping them under one suite name is deliberate: "run all
 /// tests" should be one command, and a core that passes ours and fails the
 /// official ones has not passed.
-fn suite_programs(root: &Path, suite: &str) -> Result<Vec<sw::Program>, String> {
-    let mut progs = sw::discover(root, suite).map_err(|e| format!("sw/{suite}: {e}"))?;
-    if suite == "tests" {
-        progs.extend(sw::riscv_tests(root).map_err(|e| format!("{}: {e}", sw::RISCV_TESTS))?);
-    }
-    if suite == "bench" {
-        progs.extend(sw::coremark(root).map_err(|e| format!("{}: {e}", sw::COREMARK))?);
-        progs.extend(sw::dhrystone(root).map_err(|e| format!("{}: {e}", sw::DHRYSTONE))?);
-        progs.extend(sw::embench(root).map_err(|e| format!("{}: {e}", sw::EMBENCH))?);
-    }
-    Ok(progs)
-}
-
-/// Build every program in a suite for one ISA.
-///
-/// The M-extension filter belongs here rather than at run time: an assembly
-/// test full of `div` does not fail on an rv32i core, it fails in the
-/// assembler, and a harness that reports that as a test failure is lying.
-fn build_sw(
-    tc: &toolchain::Toolchain,
-    root: &Path,
-    suite: &str,
-    isa: &str,
-    args: &Args,
-    filter: &[String],
-    cannot: &BTreeMap<String, String>,
-) -> Result<Built, String> {
-    let builder =
-        sw::SwBuilder::new(tc, root, isa, args.opt.as_deref().unwrap_or("O2"), args.verbose);
-    let has_m = isa.contains('m');
-    let mut built = Built { programs: Vec::new(), skipped: Vec::new(), cannot: Vec::new() };
-    for prog in suite_programs(root, suite)? {
-        if !filter.is_empty() && !filter.iter().any(|f| f == &prog.name) {
-            continue;
-        }
-        if prog.needs_muldiv && !has_m {
-            built.skipped.push(prog);
-            continue;
-        }
-        if let Some(why) = cannot.get(&prog.name) {
-            built.cannot.push((prog, why.clone()));
-            continue;
-        }
-        let elf = builder.build(&prog)?;
-        built.programs.push((prog, elf));
-    }
-    Ok(built)
-}
-
-fn cmd_build(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
-    let tc = toolchain::Toolchain::detect(&root.join("build/doctor"))?;
-    let picks = select(cfg, args)?;
-
-    let mut isas: Vec<String> = picks.iter().map(|(_, v)| v.isa.clone()).collect();
-    isas.sort();
-    isas.dedup();
-    for isa in &isas {
-        for suite in ["tests", "bench"] {
-            // No core here, only an ISA, so nothing is declared unpassable:
-            // `cold build` compiles everything and leaves the judging to
-            // `cold test`.
-            let built = build_sw(&tc, root, suite, isa, args, &args.positional, &BTreeMap::new())?;
-            if !built.programs.is_empty() {
-                println!("sw  {isa:<6} {suite:<6} {} programs", built.programs.len());
-            }
-        }
-    }
-
-    let sb = sim::SimBuilder {
-        tc: &tc,
-        root: root.to_path_buf(),
-        trace: args.trace,
-        verbose: args.verbose,
-    };
-    for (core, variant) in &picks {
-        let bin = sb.build(core, variant)?;
-        println!("sim {:<6} {:<10} {}", core.name, variant.name, bin.display());
-    }
-    Ok(true)
-}
 
 // ---------------------------------------------------------------------------
 // test / bench
 // ---------------------------------------------------------------------------
 
-fn cmd_run_suite(root: &Path, cfg: &Config, args: &Args, suite: &str) -> Result<bool, String> {
-    let tc = toolchain::Toolchain::detect(&root.join("build/doctor"))?;
-    let picks = select(cfg, args)?;
-    let sb = sim::SimBuilder {
-        tc: &tc,
-        root: root.to_path_buf(),
-        trace: args.trace,
-        verbose: args.verbose,
-    };
-
-    // Synthesis is only worth the wall clock for `bench`, where the answer is
-    // "how long would this take on real silicon" rather than "is it correct".
-    let want_synth = suite == "bench" && !args.no_synth;
-    let synths =
-        if want_synth { synth_all(root, cfg, &picks, &tc, args) } else { Default::default() };
-
-    let mut all_ok = true;
-    let mut any = false;
-
-    for (core, variant) in &picks {
-        let built = build_sw(&tc, root, suite, &variant.isa, args, &args.positional, &core.cannot)?;
-        if built.programs.is_empty() {
-            continue;
-        }
-        let bin = sb.build(core, variant)?;
-        any = true;
-
-        let s = synths.get(&(core.name.clone(), variant.name.clone()));
-        if suite == "tests" {
-            all_ok &= run_tests(root, cfg, args, core, variant, &bin, &built)?;
-        } else {
-            all_ok &= run_bench(root, cfg, args, core, variant, &bin, &built, s)?;
-        }
-    }
-
-    if !any {
-        return Err(format!(
-            "no programs in sw/{suite}{}",
-            if args.positional.is_empty() {
-                String::new()
-            } else {
-                format!(" matching {}", args.positional.join(", "))
-            }
-        ));
-    }
-    Ok(all_ok)
-}
-
-fn run_options(cfg: &Config, args: &Args) -> sim::RunOptions {
+fn run_options(cfg: &Config, args: &Cli) -> sim::RunOptions {
     let mut o = sim::RunOptions::from_config(cfg);
     if let Some(v) = args.imem_latency {
         o.imem_latency = v;
@@ -436,7 +88,7 @@ fn run_options(cfg: &Config, args: &Args) -> sim::RunOptions {
 
 fn json_path(
     root: &Path,
-    args: &Args,
+    args: &Cli,
     core: &str,
     variant: &str,
     suite: &str,
@@ -466,7 +118,7 @@ fn verdict(rep: &sim::Report) -> String {
 fn run_tests(
     root: &Path,
     cfg: &Config,
-    args: &Args,
+    args: &Cli,
     core: &Core,
     variant: &Variant,
     bin: &Path,
@@ -556,7 +208,7 @@ fn run_tests(
 fn run_bench(
     root: &Path,
     cfg: &Config,
-    args: &Args,
+    args: &Cli,
     core: &Core,
     variant: &Variant,
     bin: &Path,
@@ -662,18 +314,10 @@ fn print_events(root: &Path, c: &sim::Counters, scope: &str) {
         return;
     }
     let pct = |v: u64, of: u64| {
-        if of == 0 {
-            "-".to_string()
-        } else {
-            format!("{:.1}%", v as f64 * 100.0 / of as f64)
-        }
+        if of == 0 { "-".to_string() } else { format!("{:.1}%", v as f64 * 100.0 / of as f64) }
     };
     let per_k = |v: u64, of: u64| {
-        if of == 0 {
-            "-".to_string()
-        } else {
-            format!("{:.1}", v as f64 * 1000.0 / of as f64)
-        }
+        if of == 0 { "-".to_string() } else { format!("{:.1}", v as f64 * 1000.0 / of as f64) }
     };
 
     println!("\nwhere the cycles went ({scope}, {} cycles)", num(c.cycles));
@@ -752,43 +396,7 @@ fn print_suite_events(root: &Path, first_col: &str, rows: &[(String, sim::Counte
 // synth
 // ---------------------------------------------------------------------------
 
-type SynthMap = std::collections::BTreeMap<(String, String), synth::SynthResult>;
-
-fn synth_all(
-    root: &Path,
-    cfg: &Config,
-    picks: &[(&Core, &Variant)],
-    tc: &toolchain::Toolchain,
-    args: &Args,
-) -> SynthMap {
-    let Some(yosys) = tc.yosys.clone() else {
-        eprintln!("cold: yosys not found, so area, frequency and energy are omitted");
-        return SynthMap::new();
-    };
-    let n = jobs(args).min(picks.len().max(1));
-    let queue = std::sync::Mutex::new(picks.to_vec());
-    let results = std::sync::Mutex::new(SynthMap::new());
-
-    std::thread::scope(|scope| {
-        for _ in 0..n {
-            scope.spawn(|| loop {
-                let Some((core, variant)) = queue.lock().unwrap().pop() else { break };
-                match synth::synth(&yosys, root, cfg, core, variant, args.force, args.verbose) {
-                    Ok(r) => {
-                        results
-                            .lock()
-                            .unwrap()
-                            .insert((core.name.clone(), variant.name.clone()), r);
-                    }
-                    Err(e) => eprintln!("cold: {e}"),
-                }
-            });
-        }
-    });
-    results.into_inner().unwrap()
-}
-
-fn cmd_synth(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
+fn cmd_synth(root: &Path, cfg: &Config, args: &Cli) -> Result<bool, String> {
     let tc = toolchain::Toolchain::detect(&root.join("build/doctor"))?;
     if tc.yosys.is_none() {
         return Err("yosys is not installed; `cold synth` needs it".into());
@@ -857,8 +465,8 @@ fn cmd_synth(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
 // compare -- the table this whole harness exists to print
 // ---------------------------------------------------------------------------
 
-fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
-    let mut args2 = Args {
+fn cmd_compare(root: &Path, cfg: &Config, args: &Cli) -> Result<bool, String> {
+    let mut args2 = Cli {
         command: "compare".into(),
         core: args.core.clone(),
         variants: args.variants.clone(),
@@ -1070,7 +678,7 @@ fn cmd_compare(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
 // run
 // ---------------------------------------------------------------------------
 
-fn cmd_run_one(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
+fn cmd_run_one(root: &Path, cfg: &Config, args: &Cli) -> Result<bool, String> {
     let program = args
         .positional
         .first()
@@ -1139,7 +747,7 @@ fn cmd_run_one(root: &Path, cfg: &Config, args: &Args) -> Result<bool, String> {
 /// Reading the disassembly is half of understanding why a variant took the
 /// cycles it did, and finding the right objdump on a machine with four LLVMs
 /// installed is exactly the sort of thing a harness should do for you.
-fn cmd_dis(root: &Path, args: &Args) -> Result<bool, String> {
+fn cmd_dis(root: &Path, args: &Cli) -> Result<bool, String> {
     let elf = args
         .positional
         .first()

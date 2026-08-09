@@ -9,6 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::Result;
+
 pub struct Toolchain {
     pub cc: String,
     pub ld: String,
@@ -261,7 +263,7 @@ fn verilator_major(version: &str) -> u32 {
 
 impl Toolchain {
     /// Resolve every tool, or explain which one is missing.
-    pub fn detect(tmp: &Path) -> Result<Toolchain, String> {
+    pub fn detect(tmp: &Path) -> Result<Toolchain> {
         let probes = probe_all(tmp);
         let get = |name: &str| probes.iter().find(|p| p.tool == name).unwrap();
 
@@ -276,7 +278,7 @@ impl Toolchain {
             }
         }
         if !missing.is_empty() {
-            return Err(format!(
+            return Err(anyhow::anyhow!(
                 "missing tools:\n{}\n\nrun `cold doctor` for the full picture",
                 missing.join("\n")
             ));
@@ -306,14 +308,14 @@ impl Toolchain {
 
 /// Where the repository is, found by walking up from the current directory
 /// until cores.toml appears. Lets `cold test` work from any subdirectory.
-pub fn find_root() -> Result<PathBuf, String> {
-    let mut dir = std::env::current_dir().map_err(|e| e.to_string())?;
+pub fn find_root() -> Result<PathBuf> {
+    let mut dir = std::env::current_dir()?;
     loop {
         if dir.join("cores.toml").is_file() {
             return Ok(dir);
         }
         if !dir.pop() {
-            return Err("cores.toml not found in this directory or any parent".into());
+            return Err(anyhow::anyhow!("cores.toml not found in this directory or any parent"));
         }
     }
 }

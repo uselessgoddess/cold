@@ -6,9 +6,22 @@
 //! share the same ELF files, which is the point -- comparing two designs on two
 //! different binaries would not be comparing the designs.
 
-use crate::toolchain::Toolchain;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::{Result, Toolchain};
+
+#[derive(Debug, Clone)]
+pub struct Needs {
+    /// "M" extension.
+    pub muldiv: bool,
+}
+
+impl Needs {
+    pub fn none() -> Self {
+        Self { muldiv: false }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -18,8 +31,7 @@ pub struct Program {
     pub sources: Vec<PathBuf>,
     /// Extra include directories, for a multi-file benchmark that has its own.
     pub includes: Vec<PathBuf>,
-    /// Programs that use `mul` explicitly cannot run on a core without M.
-    pub needs_muldiv: bool,
+    pub needs: Needs,
     /// A foreign suite that brings its own linker script and its own startup
     /// code. `None` means sw/common/link.ld plus crt0 and libcold, which is
     /// every program we write ourselves.
@@ -63,7 +75,7 @@ pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             out.push(Program {
-                needs_muldiv: sources.iter().any(|s| uses_muldiv(s)),
+                needs: Needs { muldiv: sources.iter().any(|s| uses_muldiv(s)) },
                 name,
                 suite: suite.to_string(),
                 includes: vec![path.clone()],
@@ -74,7 +86,7 @@ pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
         } else if is_source(&path) {
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
             out.push(Program {
-                needs_muldiv: uses_muldiv(&path),
+                needs: Needs { muldiv: uses_muldiv(&path) },
                 name,
                 suite: suite.to_string(),
                 sources: vec![path],
@@ -123,7 +135,7 @@ pub fn riscv_tests(root: &Path) -> std::io::Result<Vec<Program>> {
                 // Everything under rv32um is the M extension by definition, and
                 // the sw/ heuristic would miss it: these files write `mul`
                 // through a macro, never as the first word of a line.
-                needs_muldiv: set == "rv32um",
+                needs: Needs { muldiv: set == "rv32um" },
                 sources: vec![src],
                 includes: includes.clone(),
                 link_script: Some(script.clone()),
@@ -163,7 +175,7 @@ pub fn coremark(root: &Path) -> std::io::Result<Vec<Program>> {
         // `cold compare` run; it validates its own CRCs on the way through,
         // which is more than most benchmarks do.
         suite: "bench".to_string(),
-        needs_muldiv: false,
+        needs: Needs::none(),
         sources,
         includes: vec![port, base],
         link_script: None,
@@ -200,7 +212,7 @@ pub fn dhrystone(root: &Path) -> std::io::Result<Vec<Program>> {
         // timed loop -- but it runs on a core without the M extension too,
         // through libcold's software divide, which is the comparison worth
         // being able to make.
-        needs_muldiv: false,
+        needs: Needs::none(),
         sources,
         includes: vec![port, base],
         link_script: None,
@@ -288,7 +300,7 @@ pub fn embench(root: &Path) -> std::io::Result<Vec<Program>> {
         out.push(Program {
             name: format!("{EMBENCH}-{name}"),
             suite: "bench".to_string(),
-            needs_muldiv: false,
+            needs: Needs::none(),
             sources,
             // The port first, so its stdio.h is the one found; then support/,
             // then the benchmark's own directory.
@@ -411,12 +423,12 @@ impl<'a> SwBuilder<'a> {
         obj: &Path,
         extra_inc: &[PathBuf],
         extra_flags: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         if self.fresh(obj, &[src]) {
             return Ok(());
         }
         if let Some(parent) = obj.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(parent)?;
         }
         let mut cmd = Command::new(&self.tc.cc);
         cmd.args(self.cflags());
@@ -428,7 +440,7 @@ impl<'a> SwBuilder<'a> {
         run(cmd, self.verbose)
     }
 
-    fn link(&self, objs: &[PathBuf], elf: &Path, script: &Path) -> Result<(), String> {
+    fn link(&self, objs: &[PathBuf], elf: &Path, script: &Path) -> Result<()> {
         let mut inputs: Vec<&Path> = objs.iter().map(|p| p.as_path()).collect();
         inputs.push(script);
         if self.fresh(elf, &inputs) {
@@ -444,7 +456,7 @@ impl<'a> SwBuilder<'a> {
     }
 
     /// crt0 and the runtime, shared by every program with this ISA.
-    fn runtime(&self) -> Result<Vec<PathBuf>, String> {
+    fn runtime(&self) -> Result<Vec<PathBuf>> {
         let common = self.root.join("sw/common");
         let out = self.out_dir();
         let mut objs = Vec::new();
@@ -456,7 +468,7 @@ impl<'a> SwBuilder<'a> {
         Ok(objs)
     }
 
-    pub fn build(&self, prog: &Program) -> Result<PathBuf, String> {
+    pub fn build(&self, prog: &Program) -> Result<PathBuf> {
         let out = self.out_dir().join(&prog.suite);
         // A program that brings its own linker script brings its own reset
         // vector too; linking our crt0 next to it would give the image two.
@@ -475,7 +487,7 @@ impl<'a> SwBuilder<'a> {
         }
 
         let elf = out.join(format!("{}.elf", prog.name));
-        std::fs::create_dir_all(elf.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(elf.parent().unwrap())?;
         let script =
             prog.link_script.clone().unwrap_or_else(|| self.root.join("sw/common/link.ld"));
         self.link(&objs, &elf, &script)?;
@@ -483,13 +495,15 @@ impl<'a> SwBuilder<'a> {
     }
 }
 
-fn run(mut cmd: Command, verbose: bool) -> Result<(), String> {
+fn run(mut cmd: Command, verbose: bool) -> Result<()> {
     if verbose {
         eprintln!("+ {}", pretty(&cmd));
     }
-    let out = cmd.output().map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
+    let out = cmd
+        .output()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", cmd.get_program().to_string_lossy()))?;
     if !out.status.success() {
-        return Err(format!(
+        return Err(anyhow::anyhow!(
             "{}\n{}{}",
             pretty(&cmd),
             String::from_utf8_lossy(&out.stdout),
@@ -588,7 +602,7 @@ mod tests {
         t.write("sw/tests/calc.c", "int f(int a, int b) { return a * b / 3; }\n");
 
         let progs = discover(t.path(), "tests").expect("discovers");
-        let by = |n: &str| progs.iter().find(|p| p.name == n).expect("program").needs_muldiv;
+        let by = |n: &str| progs.iter().find(|p| p.name == n).expect("program").needs.muldiv;
         assert!(by("mult"));
         assert!(!by("adds"));
         assert!(!by("label"));
@@ -620,8 +634,8 @@ mod tests {
         assert!(progs.iter().all(|p| p.suite == RISCV_TESTS && p.link_script.is_some()));
         // rv32um is the M extension by definition, and its sources reach the
         // instruction through a macro the sw/ heuristic would never see
-        assert_eq!(progs.iter().filter(|p| p.needs_muldiv).count(), 1);
-        assert!(progs[2].needs_muldiv);
+        assert_eq!(progs.iter().filter(|p| p.needs.muldiv).count(), 1);
+        assert!(progs[2].needs.muldiv);
     }
 
     #[test]
