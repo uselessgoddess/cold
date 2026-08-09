@@ -81,6 +81,9 @@ impl Default for Energy {
     }
 }
 
+/// Program name -> the reason a core gives for not passing it.
+pub type Cannot = BTreeMap<String, String>;
+
 #[derive(Debug, Deserialize)]
 pub struct Core {
     pub name: String,
@@ -95,7 +98,7 @@ pub struct Core {
     /// lie a harness exists to prevent. Declaring it here makes the omission
     /// something you have to write down and something the table then prints.
     #[serde(default)]
-    pub cannot: BTreeMap<String, String>,
+    pub cannot: Cannot,
     #[serde(default, rename = "variant")]
     pub variants: Vec<Variant>,
 }

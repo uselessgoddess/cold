@@ -209,7 +209,7 @@ impl Harness {
         synth: Option<&SynthResult>,
     ) -> Result<Runs> {
         let (core, variant) = design;
-        let built = self.compile(tc, design, Suite::Bench, &[])?;
+        let built = self.compile(tc, &variant.isa, &core.cannot, Suite::Bench, &[])?;
         if built.programs.is_empty() {
             bail!("no benchmarks in sw/bench");
         }

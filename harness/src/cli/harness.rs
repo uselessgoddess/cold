@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use cold::config::Design;
+use cold::config::{Cannot, Design};
 use cold::report::{MODEL_FOOTNOTE, Table, num, si_energy, si_time};
 use cold::sim::{self, SimBuilder};
 use cold::sw::{self, Program, SwBuilder};
@@ -111,25 +111,27 @@ impl Harness {
         Ok(progs)
     }
 
-    /// Compile a suite for one design, keeping the programs it left out and
-    /// why. `wanted` is the list from the command line; empty means all.
+    /// Compile a suite for one ISA, keeping the programs it left out and why.
+    /// `wanted` is the list from the command line; empty means all, and
+    /// `cannot` is the core's own list of programs it declares it cannot pass --
+    /// empty when there is no core in the question, as in `cold build`.
     pub fn compile(
         &self,
         tc: &Toolchain,
-        (core, variant): Design,
+        isa: &str,
+        cannot: &Cannot,
         suite: Suite,
         wanted: &[String],
     ) -> Result<Built> {
-        let sw =
-            SwBuilder::new(tc, &self.root, &variant.isa, &self.options.opt, self.options.verbose);
+        let sw = SwBuilder::new(tc, &self.root, isa, &self.options.opt, self.options.verbose);
         let mut built = Built::default();
         for prog in self.programs(suite)? {
             if !wanted.is_empty() && !wanted.contains(&prog.name) {
                 continue;
             }
-            if prog.muldiv && !variant.isa.contains('m') {
+            if prog.muldiv && !isa.contains('m') {
                 built.skipped.push(prog);
-            } else if let Some(why) = core.cannot.get(&prog.name) {
+            } else if let Some(why) = cannot.get(&prog.name) {
                 built.cannot.push((prog, why.clone()));
             } else {
                 let elf = sw.build(&prog)?;
@@ -153,7 +155,7 @@ impl Harness {
         let mut ok = true;
         let mut any = false;
         for &(core, variant) in designs {
-            let built = self.compile(tc, (core, variant), suite, wanted)?;
+            let built = self.compile(tc, &variant.isa, &core.cannot, suite, wanted)?;
             if built.programs.is_empty() {
                 continue;
             }
@@ -328,13 +330,16 @@ impl Harness {
         // run rv32im run the same bytes, and building them twice would only
         // make the second one look fast.
         let mut done = Vec::new();
-        for &(core, variant) in &designs {
+        for &(_, variant) in &designs {
             if done.contains(&&variant.isa) {
                 continue;
             }
             done.push(&variant.isa);
             for suite in [Suite::Tests, Suite::Bench] {
-                let built = self.compile(&tc, (core, variant), suite, wanted)?;
+                // No core in the question, only an ISA, so nothing is declared
+                // unpassable: `cold build` compiles everything and leaves the
+                // judging to `cold test`.
+                let built = self.compile(&tc, &variant.isa, &Cannot::new(), suite, wanted)?;
                 if !built.programs.is_empty() {
                     println!("sw  {:<6} {suite:<6} {} programs", variant.isa, built.programs.len());
                 }
