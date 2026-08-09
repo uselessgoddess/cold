@@ -172,10 +172,32 @@ struct Stat {
     chip_area: Option<f64>,
 }
 
-/// A stat line is `<count> <name>`, or `<count> <area> <name>` when yosys was
-/// given a liberty file (`8  -  $scopeinfo`, `358  380.912  AND2_X1`). The
-/// per-cell-type lines follow the `cells` line and stop at the first line that
-/// is not one, which is how a library cell named like prose stays out.
+/// One line of a `stat` block, as a count and the thing counted -- where the
+/// total reads as the cell type `cells`, because that is how yosys writes it.
+///
+/// The two yosys layouts disagree about the order. Up to 0.35 -- Ubuntu 24.04
+/// still ships 0.33 -- the list is `$_AND_  229` under a `Number of cells:`
+/// heading; from 0.36 it is a table, `229  -  $_AND_`, whose middle column is
+/// what the library charges for the cell (`-` where it prices nothing). A cell
+/// type is never a bare number, so whichever field is one is the count.
+fn cell_line<'a>(fields: &[&'a str]) -> Option<(u64, &'a str)> {
+    match *fields {
+        ["Number", "of", "cells:", n] => Some((n.parse().ok()?, "cells")),
+        [a, b] => match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(n), Err(_)) => Some((n, b)),
+            (Err(_), Ok(n)) => Some((n, a)),
+            _ => None,
+        },
+        // anything else in the middle position means this is not a cell line
+        [n, area, name] if area.parse::<f64>().is_ok() || area == "-" => {
+            Some((n.parse().ok()?, name))
+        }
+        _ => None,
+    }
+}
+
+/// The per-cell-type lines follow the `cells` line and stop at the first line
+/// that is not one, which is how a library cell named like prose stays out.
 fn read_stat(block: &str) -> Stat {
     let mut st = Stat { cells: 0, counts: BTreeMap::new(), chip_area: None };
     let mut in_cells = false;
@@ -185,16 +207,7 @@ fn read_stat(block: &str) -> Stat {
             st.chip_area = rest.trim().parse::<f64>().ok();
         }
         let fields: Vec<&str> = t.split_whitespace().collect();
-        let counted = match fields.as_slice() {
-            [n, name] => n.parse::<u64>().ok().map(|n| (n, *name)),
-            // the middle field is the area, `-` for a cell the library does not
-            // price; anything else in that position means this is not a cell line
-            [n, area, name] if area.parse::<f64>().is_ok() || *area == "-" => {
-                n.parse::<u64>().ok().map(|n| (n, *name))
-            }
-            _ => None,
-        };
-        match counted {
+        match cell_line(&fields) {
             Some((n, "cells")) => {
                 st.cells = n;
                 in_cells = true;
@@ -387,6 +400,37 @@ Longest topological path in cold_top (length=91):
    Chip area for module '\\cold_top': 3212.068000
 ";
 
+    /// The same two blocks as yosys 0.33 writes them: a heading instead of a
+    /// table, the count on the right, and no area column at all -- the library
+    /// speaks only through `Chip area`. Ubuntu 24.04 ships this yosys, so this
+    /// is what CI reads.
+    const GENERIC_OLD: &str = "\
+=== cold_top ===
+
+   Number of wires:               1200
+   Number of processes:              0
+   Number of cells:                 17
+     $_AND_                          4
+     $_XOR_                          2
+     $_DFF_P_                        8
+     $_MUX_                          2
+     $scopeinfo                      1
+";
+
+    const MAPPED_OLD: &str = "\
+=== cold_top ===
+
+   Number of wires:              22000
+   Number of cells:                 20
+     $scopeinfo                      1
+     AND2_X1                        10
+     DFFR_X1                         6
+     XOR2_X1                         3
+
+   Area for cell type $scopeinfo is unknown!
+   Chip area for module '\\cold_top': 3212.068000
+";
+
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
     }
@@ -443,6 +487,23 @@ Longest topological path in cold_top (length=91):
         assert_eq!(r.flops, 6);
         assert!(close(r.area_um2.unwrap(), 3212.068));
         assert_eq!(r.library.as_deref(), Some("nangate.lib"));
+        Ok(())
+    }
+
+    /// The same log from an older yosys has to produce the same numbers, or the
+    /// area column is a zero on every machine that installed yosys from its
+    /// distribution rather than building it.
+    #[test]
+    fn parse_reads_the_older_yosys_layout_too() -> Result<()> {
+        let log = format!("{GENERIC_OLD}{LTP}{MAPPED_OLD}");
+        let r = parse(&log, &cfg(), "frost", "base", Some("nangate.lib".into()))?;
+
+        assert!(close(r.area_ge, 6.0 + 6.0 + 40.0 + 4.66), "area_ge was {}", r.area_ge);
+        assert_eq!(r.unknown_cells, vec!["$_MUX_".to_string()]);
+        assert_eq!(r.cells, 20);
+        assert_eq!(r.flops, 6);
+        assert!(close(r.area_um2.unwrap(), 3212.068));
+        assert_eq!(r.depth, 91);
         Ok(())
     }
 
