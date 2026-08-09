@@ -126,9 +126,16 @@ different libraries disagree about area and agree about frequency.
 
 ## The harness
 
-`harness/` is a Rust binary named `cold` with three dependencies (`serde`,
-`serde_json`, `toml`). `./cold` at the repository root builds it on demand and
-forwards to it, so there is nothing to install.
+`harness/` is a Rust crate: a library that answers questions about the
+repository, and a binary named `cold` that asks them and prints the answers.
+`./cold` at the repository root builds it on demand and forwards to it, so
+there is nothing to install.
+
+Nothing in the library prints, and nothing in it uses `anyhow`: it returns data
+or a `cold::Error`, which is what lets the tests read the answers instead of
+scraping them out of a table. The command line is the other side of that line
+-- it is where a message a person reads is composed, and the only place errors
+are flattened into one.
 
 | module | responsibility |
 | --- | --- |
@@ -139,7 +146,9 @@ forwards to it, so there is nothing to install.
 | `synth.rs` | the yosys flow and its log parser |
 | `report.rs` | counters plus synthesis, through the models, into aligned tables |
 | `doctor.rs` | the invariants: the event table, the `cold_top` contract |
-| `main.rs` | the commands |
+| `error.rs`, `fs.rs`, `cmd.rs` | the one error type, and the file and process calls that carry their path or command into it |
+| `cli/` | what was typed (`args.rs`), the commands (`harness.rs`, `compare.rs`, `events.rs`) |
+| `main.rs` | parse, dispatch, exit status. Fifteen lines |
 
 ## How a run flows
 

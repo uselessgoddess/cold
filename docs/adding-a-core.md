@@ -11,7 +11,7 @@ Three lines in [`cores.toml`](../cores.toml):
 ```toml
   [[core.variant]]
   name        = "bht1k"
-  description = "a thousand-entry branch history table"
+  desc        = "a thousand-entry branch history table"
   params      = { BRANCH_PRED = 2, BHT_BITS = 10 }
 ```
 
@@ -88,7 +88,7 @@ depth, not its module names, not its ISA beyond what `cores.toml` says.
    ```toml
    [[core]]
    name        = "mycore"
-   description = "what makes it interesting"
+   desc        = "what makes it interesting"
    dir         = "rtl/core/mycore"
 
      [[core.variant]]
