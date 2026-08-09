@@ -119,6 +119,11 @@ with the variant's parameters as `chparam`. Cell counts and flop counts are
 measurements. The critical path is not -- see
 [metrics.md](metrics.md#est-mhz-and-est-time-modelled).
 
+The numbers come out of the log yosys writes, and yosys changed how it writes
+`stat` in 0.36: the count moved from the right of the cell name to the left, and
+gained an area column. Both layouts are read, because the yosys a distribution
+ships is often the older one.
+
 A liberty file in `synth/lib/` (see [`synth/fetch-liberty.sh`](../synth/fetch-liberty.sh))
 adds an area in square microns from the library's own cell areas. Depth always
 comes from the generic gate mapping, liberty or not, so two machines with
