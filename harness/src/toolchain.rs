@@ -6,10 +6,11 @@
 //! a tool that fails the probe is not found. That is what makes `cold doctor`
 //! worth running.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::Result;
+use crate::{Error, Result, fs};
 
 pub struct Toolchain {
     pub cc: String,
@@ -21,10 +22,36 @@ pub struct Toolchain {
     pub yosys: Option<String>,
 }
 
+/// A tool named by what it has to be able to do. There is no `cc` on this
+/// machine; there is a clang that can be made to produce RV32 objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Cc,
+    Ld,
+    Verilator,
+    Yosys,
+    Cxx,
+}
+
+impl fmt::Display for Tool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Tool::Cc => "cc (riscv32)",
+            Tool::Ld => "ld (elf32lriscv)",
+            Tool::Verilator => "verilator",
+            Tool::Yosys => "yosys",
+            Tool::Cxx => "c++ (host)",
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Probe {
-    pub tool: &'static str,
+    pub tool: Tool,
+    /// The command that passed the probe. `None` is the whole failure.
     pub found: Option<String>,
     pub version: String,
+    /// What to do about it, when there is something to do.
     pub note: String,
     pub required: bool,
 }
@@ -35,80 +62,17 @@ impl Probe {
     }
 }
 
-fn env_override(var: &str) -> Option<String> {
-    std::env::var(var).ok().filter(|s| !s.is_empty())
-}
-
-fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("").trim().to_string()
-}
-
-fn run(cmd: &str, args: &[&str]) -> Option<std::process::Output> {
-    Command::new(cmd).args(args).output().ok()
-}
-
-pub fn version_of(cmd: &str, flag: &str) -> Option<String> {
-    let out = run(cmd, &[flag])?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let text = if text.trim().is_empty() {
-        String::from_utf8_lossy(&out.stderr).to_string()
-    } else {
-        text.to_string()
-    };
-    Some(first_line(&text))
-}
-
-/// Does this compiler actually produce RV32 objects? Newer LLVMs bundled with
-/// other language toolchains answer `--version` cheerfully and then fail on
-/// the first freestanding RISC-V translation unit.
-fn cc_makes_rv32(cc: &str, tmp: &Path) -> bool {
-    let src = tmp.join("probe.c");
-    let obj = tmp.join("probe.o");
-    if std::fs::write(&src, "int cold_probe(int x) { return x * 3; }\n").is_err() {
-        return false;
-    }
-    let ok = Command::new(cc)
-        .args(["--target=riscv32", "-march=rv32im", "-mabi=ilp32", "-nostdlibinc"])
-        .args(["-ffreestanding", "-c"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    ok && obj.exists()
-}
-
-fn ld_links_rv32(ld: &str, cc: &str, tmp: &Path) -> bool {
-    let src = tmp.join("probe_link.c");
-    let obj = tmp.join("probe_link.o");
-    let elf = tmp.join("probe_link.elf");
-    if std::fs::write(&src, "void _start(void) {}\n").is_err() {
-        return false;
-    }
-    let compiled = Command::new(cc)
-        .args(["--target=riscv32", "-march=rv32im", "-mabi=ilp32", "-nostdlibinc"])
-        .args(["-ffreestanding", "-c"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !compiled {
-        return false;
-    }
-    Command::new(ld)
-        .args(["-m", "elf32lriscv", "-o"])
-        .arg(&elf)
-        .arg(&obj)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-        && elf.exists()
+pub fn probe_all(tmp: &Path) -> Vec<Probe> {
+    let _ = fs::create_dir(tmp);
+    let cc = cc(tmp);
+    let ld = ld(cc.found.as_deref(), tmp);
+    vec![
+        cc,
+        ld,
+        verilator(),
+        by_version(Tool::Yosys, "COLD_YOSYS", "yosys", "only `cold synth` needs it", false),
+        by_version(Tool::Cxx, "CXX", "c++", "verilator needs one to build the simulator", true),
+    ]
 }
 
 /// Candidate names, newest first. An explicit COLD_CC/COLD_LD wins outright:
@@ -135,187 +99,176 @@ const LD_CANDIDATES: &[&str] = &[
     "riscv64-linux-gnu-ld",
 ];
 
-pub fn probe_all(tmp: &Path) -> Vec<Probe> {
-    let _ = std::fs::create_dir_all(tmp);
-    let mut probes = Vec::new();
-
-    // ---- the compiler
-    let mut cc_found = None;
-    let mut cc_note = String::new();
-    if let Some(explicit) = env_override("COLD_CC") {
-        if cc_makes_rv32(&explicit, tmp) {
-            cc_found = Some(explicit);
-            cc_note = "from COLD_CC".into();
-        } else {
-            cc_note = format!("COLD_CC={explicit} cannot compile for riscv32");
-        }
-    } else {
-        for cand in CC_CANDIDATES {
-            if version_of(cand, "--version").is_some() && cc_makes_rv32(cand, tmp) {
-                cc_found = Some((*cand).to_string());
-                break;
-            }
-        }
-        if cc_found.is_none() {
-            cc_note = "install clang (any version with the RISC-V target) or a riscv gcc".into();
-        }
-    }
-    let cc_version =
-        cc_found.as_deref().and_then(|c| version_of(c, "--version")).unwrap_or_default();
-    probes.push(Probe {
-        tool: "cc (riscv32)",
-        found: cc_found.clone(),
-        version: cc_version,
-        note: cc_note,
-        required: true,
-    });
-
-    // ---- the linker
-    let mut ld_found = None;
-    let mut ld_note = String::new();
-    if let Some(cc) = cc_found.as_deref() {
-        if let Some(explicit) = env_override("COLD_LD") {
-            if ld_links_rv32(&explicit, cc, tmp) {
-                ld_found = Some(explicit);
-                ld_note = "from COLD_LD".into();
-            } else {
-                ld_note = format!("COLD_LD={explicit} cannot link elf32lriscv");
-            }
-        } else {
-            for cand in LD_CANDIDATES {
-                if ld_links_rv32(cand, cc, tmp) {
-                    ld_found = Some((*cand).to_string());
-                    break;
-                }
-            }
-            if ld_found.is_none() {
-                ld_note = "install lld, or a riscv binutils".into();
-            }
-        }
-    } else {
-        ld_note = "skipped: no working compiler to link against".into();
-    }
-    let ld_version =
-        ld_found.as_deref().and_then(|c| version_of(c, "--version")).unwrap_or_default();
-    probes.push(Probe {
-        tool: "ld (elf32lriscv)",
-        found: ld_found,
-        version: ld_version,
-        note: ld_note,
-        required: true,
-    });
-
-    // ---- verilator
-    let verilator = env_override("COLD_VERILATOR").unwrap_or_else(|| "verilator".into());
-    let vver = version_of(&verilator, "--version");
-    let vnote = match &vver {
-        Some(v) if verilator_major(v) < 5 => {
-            "verilator 5 or newer is required (this harness uses --Mdir with -G)".to_string()
-        }
-        Some(_) => String::new(),
-        None => "install verilator 5 or newer".to_string(),
-    };
-    let vok = vver.as_ref().map(|v| verilator_major(v) >= 5).unwrap_or(false);
-    probes.push(Probe {
-        tool: "verilator",
-        found: if vok { Some(verilator.clone()) } else { None },
-        version: vver.unwrap_or_default(),
-        note: vnote,
-        required: true,
-    });
-
-    // ---- yosys, only needed for `cold synth`
-    let yosys = env_override("COLD_YOSYS").unwrap_or_else(|| "yosys".into());
-    let yver = version_of(&yosys, "--version");
-    probes.push(Probe {
-        tool: "yosys",
-        found: yver.as_ref().map(|_| yosys.clone()),
-        version: yver.clone().unwrap_or_default(),
-        note: if yver.is_none() { "only `cold synth` needs it".into() } else { String::new() },
-        required: false,
-    });
-
-    // ---- a C++ compiler for the testbench
-    let cxx = env_override("CXX").unwrap_or_else(|| "c++".into());
-    let cxxver = version_of(&cxx, "--version");
-    probes.push(Probe {
-        tool: "c++ (host)",
-        found: cxxver.as_ref().map(|_| cxx.clone()),
-        version: cxxver.clone().unwrap_or_default(),
-        note: if cxxver.is_none() {
-            "verilator needs one to build the simulator".into()
-        } else {
-            String::new()
-        },
-        required: true,
-    });
-
-    probes
+fn cc(tmp: &Path) -> Probe {
+    let (found, note) = pick(
+        "COLD_CC",
+        CC_CANDIDATES,
+        |cc| makes_rv32(cc, tmp),
+        "cannot compile for riscv32",
+        "install clang (any version with the RISC-V target) or a riscv gcc",
+    );
+    probe(Tool::Cc, found, note, true)
 }
 
-fn verilator_major(version: &str) -> u32 {
+fn ld(cc: Option<&str>, tmp: &Path) -> Probe {
+    let Some(cc) = cc else {
+        return probe(Tool::Ld, None, "skipped: no working compiler to link against".into(), true);
+    };
+    let (found, note) = pick(
+        "COLD_LD",
+        LD_CANDIDATES,
+        |ld| links_rv32(ld, cc, tmp),
+        "cannot link elf32lriscv",
+        "install lld, or a riscv binutils",
+    );
+    probe(Tool::Ld, found, note, true)
+}
+
+/// The named tool if it works, else the first candidate that does, else the
+/// advice. Returns what was found and what to say about it.
+fn pick(
+    var: &str,
+    candidates: &[&str],
+    works: impl Fn(&str) -> bool,
+    refused: &str,
+    advice: &str,
+) -> (Option<String>, String) {
+    match env_override(var) {
+        Some(named) if works(&named) => (Some(named), format!("from {var}")),
+        Some(named) => (None, format!("{var}={named} {refused}")),
+        None => match candidates.iter().find(|c| works(c)) {
+            Some(&found) => (Some(found.to_string()), String::new()),
+            None => (None, advice.to_string()),
+        },
+    }
+}
+
+fn probe(tool: Tool, found: Option<String>, note: String, required: bool) -> Probe {
+    let version = found.as_deref().and_then(|c| version_of(c, "--version")).unwrap_or_default();
+    Probe { tool, found, version, note, required }
+}
+
+/// A tool that only has to exist, identified by answering `--version`.
+fn by_version(tool: Tool, var: &str, default: &str, advice: &str, required: bool) -> Probe {
+    let cmd = env_override(var).unwrap_or_else(|| default.into());
+    let version = version_of(&cmd, "--version");
+    Probe {
+        tool,
+        note: if version.is_none() { advice.into() } else { String::new() },
+        found: version.as_ref().map(|_| cmd),
+        version: version.unwrap_or_default(),
+        required,
+    }
+}
+
+/// Verilator earns an exception: it exists on most machines at a version that
+/// cannot run this harness, and "found, but 4.x" is not found.
+fn verilator() -> Probe {
+    let cmd = env_override("COLD_VERILATOR").unwrap_or_else(|| "verilator".into());
+    let version = version_of(&cmd, "--version");
+    let major = version.as_deref().map(major).unwrap_or(0);
+    let note = match &version {
+        Some(_) if major < 5 => {
+            "verilator 5 or newer is required (this harness uses --Mdir with -G)"
+        }
+        Some(_) => "",
+        None => "install verilator 5 or newer",
+    };
+    Probe {
+        tool: Tool::Verilator,
+        found: (major >= 5).then_some(cmd),
+        version: version.unwrap_or_default(),
+        note: note.to_string(),
+        required: true,
+    }
+}
+
+fn env_override(var: &str) -> Option<String> {
+    std::env::var(var).ok().filter(|s| !s.is_empty())
+}
+
+pub fn version_of(cmd: &str, flag: &str) -> Option<String> {
+    let out = Command::new(cmd).arg(flag).output().ok().filter(|o| o.status.success())?;
+    // Some tools answer on stderr, and one line is all anybody reads.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let text = if text.trim().is_empty() { String::from_utf8_lossy(&out.stderr) } else { text };
+    Some(text.lines().next().unwrap_or("").trim().to_string())
+}
+
+fn major(version: &str) -> u32 {
     // "Verilator 5.050 2026-07-01 rev ..."
-    version
-        .split_whitespace()
-        .find_map(|w| w.split('.').next().and_then(|n| n.parse::<u32>().ok()))
-        .unwrap_or(0)
+    version.split_whitespace().find_map(|w| w.split('.').next()?.parse().ok()).unwrap_or(0)
+}
+
+/// Does this compiler actually produce RV32 objects? Newer LLVMs bundled with
+/// other language toolchains answer `--version` cheerfully and then fail on
+/// the first freestanding RISC-V translation unit.
+fn makes_rv32(cc: &str, tmp: &Path) -> bool {
+    compile(cc, tmp, "probe.c", "int cold_probe(int x) { return x * 3; }\n").is_some()
+}
+
+fn links_rv32(ld: &str, cc: &str, tmp: &Path) -> bool {
+    let Some(obj) = compile(cc, tmp, "probe_link.c", "void _start(void) {}\n") else {
+        return false;
+    };
+    let elf = tmp.join("probe_link.elf");
+    let linked = Command::new(ld)
+        .args(["-m", "elf32lriscv", "-o"])
+        .arg(&elf)
+        .arg(&obj)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    linked && elf.exists()
+}
+
+/// Compile one freestanding translation unit for RV32, returning the object.
+fn compile(cc: &str, tmp: &Path, name: &str, source: &str) -> Option<PathBuf> {
+    let src = tmp.join(name);
+    let obj = src.with_extension("o");
+    std::fs::write(&src, source).ok()?;
+    let compiled = Command::new(cc)
+        .args(["--target=riscv32", "-march=rv32im", "-mabi=ilp32", "-nostdlibinc"])
+        .args(["-ffreestanding", "-c"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    (compiled && obj.exists()).then_some(obj)
 }
 
 impl Toolchain {
     /// Resolve every tool, or explain which one is missing.
     pub fn detect(tmp: &Path) -> Result<Toolchain> {
         let probes = probe_all(tmp);
-        let get = |name: &str| probes.iter().find(|p| p.tool == name).unwrap();
+        let found = |tool| probes.iter().find(|p| p.tool == tool).and_then(|p| p.found.clone());
 
-        let cc = get("cc (riscv32)");
-        let ld = get("ld (elf32lriscv)");
-        let verilator = get("verilator");
-
-        let mut missing = Vec::new();
-        for p in [cc, ld, verilator] {
-            if p.found.is_none() {
-                missing.push(format!("  {:<18} {}", p.tool, p.note));
-            }
-        }
-        if !missing.is_empty() {
-            return Err(anyhow::anyhow!(
-                "missing tools:\n{}\n\nrun `cold doctor` for the full picture",
-                missing.join("\n")
-            ));
-        }
-
-        let cc_name = cc.found.clone().unwrap();
-        let prefix_tool = |suffix: &str| -> Option<String> {
-            // llvm-objdump-18 next to clang-18, or the plain name.
-            let versioned = cc_name.rsplit_once('-').map(|(_, v)| format!("llvm-{suffix}-{v}"));
-            versioned.filter(|c| version_of(c, "--version").is_some()).or_else(|| {
-                let plain = format!("llvm-{suffix}");
-                version_of(&plain, "--version").map(|_| plain)
-            })
+        let (cc, ld, verilator) = (found(Tool::Cc), found(Tool::Ld), found(Tool::Verilator));
+        let (Some(cc), Some(ld), Some(verilator)) = (cc, ld, verilator) else {
+            return Err(Error::MissingTools(probes.into_iter().filter(|p| !p.ok()).collect()));
         };
 
-        let objdump = prefix_tool("objdump");
+        // llvm-objdump-18 next to clang-18, or the plain name.
+        let versioned = cc.rsplit_once('-').map(|(_, v)| format!("llvm-objdump-{v}"));
+        let objdump = versioned
+            .filter(|c| version_of(c, "--version").is_some())
+            .or_else(|| version_of("llvm-objdump", "--version").map(|_| "llvm-objdump".into()));
 
-        Ok(Toolchain {
-            cc: cc_name,
-            ld: ld.found.clone().unwrap(),
-            objdump,
-            verilator: verilator.found.clone().unwrap(),
-            yosys: get("yosys").found.clone(),
-        })
+        Ok(Toolchain { cc, ld, objdump, verilator, yosys: found(Tool::Yosys) })
     }
 }
 
 /// Where the repository is, found by walking up from the current directory
 /// until cores.toml appears. Lets `cold test` work from any subdirectory.
 pub fn find_root() -> Result<PathBuf> {
-    let mut dir = std::env::current_dir()?;
+    let mut dir =
+        std::env::current_dir().map_err(|source| Error::Io { path: ".".into(), source })?;
     loop {
         if dir.join("cores.toml").is_file() {
             return Ok(dir);
         }
         if !dir.pop() {
-            return Err(anyhow::anyhow!("cores.toml not found in this directory or any parent"));
+            return Err(Error::NoRepository);
         }
     }
 }

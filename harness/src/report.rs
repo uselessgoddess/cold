@@ -63,9 +63,15 @@ pub fn estimate(c: &Counters, synth: Option<&SynthResult>, energy: &Energy) -> E
 
 pub struct Table {
     headers: Vec<String>,
-    rows: Vec<Vec<String>>,
+    rows: Vec<Row>,
     /// Right-align everything but the first column, which is a name.
     left: Vec<bool>,
+}
+
+enum Row {
+    Cells(Vec<String>),
+    /// A horizontal line, for the totals under a suite.
+    Rule,
 }
 
 impl Table {
@@ -89,11 +95,11 @@ impl Table {
     }
 
     pub fn row<S: AsRef<str>>(&mut self, cells: &[S]) {
-        self.rows.push(cells.iter().map(|c| c.as_ref().to_string()).collect());
+        self.rows.push(Row::Cells(cells.iter().map(|c| c.as_ref().to_string()).collect()));
     }
 
     pub fn rule(&mut self) {
-        self.rows.push(vec!["\x00".to_string()]);
+        self.rows.push(Row::Rule);
     }
 
     pub fn print(&self) {
@@ -103,49 +109,39 @@ impl Table {
     /// The table as text. `print` is the whole caller; it exists separately so
     /// that a test can check the alignment rather than a person having to.
     pub fn render(&self) -> String {
-        let n = self.headers.len();
-        let mut w: Vec<usize> = self.headers.iter().map(|h| display_width(h)).collect();
-        for r in &self.rows {
-            if r.first().map(|c| c == "\x00").unwrap_or(false) {
-                continue;
-            }
-            for (i, c) in r.iter().enumerate().take(n) {
-                w[i] = w[i].max(display_width(c));
+        // A column is as wide as the widest thing in it, header included.
+        let mut widths: Vec<usize> = self.headers.iter().map(|h| h.chars().count()).collect();
+        for row in &self.rows {
+            let Row::Cells(cells) = row else { continue };
+            for (cell, width) in cells.iter().zip(&mut widths) {
+                *width = (*width).max(cell.chars().count());
             }
         }
 
         let line = |cells: &[String]| {
-            let mut s = String::new();
-            for (i, width) in w.iter().enumerate().take(n) {
-                let cell = cells.get(i).map(|c| c.as_str()).unwrap_or("");
+            let mut out = String::new();
+            for (i, &width) in widths.iter().enumerate() {
                 if i > 0 {
-                    s.push_str("  ");
+                    out.push_str("  ");
                 }
-                s.push_str(&pad(cell, *width, self.left[i]));
+                out.push_str(&pad(cells.get(i).map_or("", String::as_str), width, self.left[i]));
             }
-            s.trim_end().to_string()
+            out.trim_end().to_string()
         };
 
-        let rule = w.iter().map(|x| "-".repeat(*x)).collect::<Vec<_>>().join("  ");
+        let rule = widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("  ");
         let mut out = vec![line(&self.headers), rule.clone()];
-        for r in &self.rows {
-            if r.first().map(|c| c == "\x00").unwrap_or(false) {
-                out.push(rule.clone());
-            } else {
-                out.push(line(r));
-            }
-        }
+        out.extend(self.rows.iter().map(|row| match row {
+            Row::Cells(cells) => line(cells),
+            Row::Rule => rule.clone(),
+        }));
         out.join("\n")
     }
 }
 
-fn display_width(s: &str) -> usize {
-    s.chars().count()
-}
-
-fn pad(s: &str, w: usize, left: bool) -> String {
-    let pad = w.saturating_sub(display_width(s));
-    if left { format!("{s}{}", " ".repeat(pad)) } else { format!("{}{s}", " ".repeat(pad)) }
+fn pad(s: &str, width: usize, left: bool) -> String {
+    let pad = " ".repeat(width.saturating_sub(s.chars().count()));
+    if left { format!("{s}{pad}") } else { format!("{pad}{s}") }
 }
 
 // ---------------------------------------------------------------------------
@@ -271,7 +267,7 @@ mod tests {
         let s = synth(10_000.0, 500.0);
         let e = estimate(&counters(1000, 800, &[]), Some(&s), &Energy::default());
         // a thousand cycles at 500MHz is two microseconds
-        assert!(close(e.est_ns.expect("nanoseconds"), 2000.0));
+        assert!(close(e.est_ns.unwrap(), 2000.0));
         assert_eq!(e.freq_mhz, Some(500.0));
     }
 
@@ -305,7 +301,7 @@ mod tests {
             ],
         );
         let e = estimate(&c, Some(&synth(10_000.0, 500.0)), &Energy::default());
-        assert!(close(e.energy_nj.expect("energy"), 25.92), "{:?}", e.energy_nj);
+        assert!(close(e.energy_nj.unwrap(), 25.92), "{:?}", e.energy_nj);
     }
 
     /// A stalled cycle retires nothing and still pays for the clock tree, which
