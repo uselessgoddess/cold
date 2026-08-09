@@ -4,16 +4,14 @@
 //! build/sim/. Verilating frost takes a couple of seconds, so a sweep over ten
 //! variants pays that once and then runs at a few megahertz.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::Result;
 use crate::config::{Config, Core, Variant};
-use crate::sw::pretty;
 use crate::toolchain::Toolchain;
+use crate::{Error, Result, cmd, fs};
 
 pub struct SimBuilder<'a> {
     pub tc: &'a Toolchain,
@@ -32,35 +30,31 @@ impl<'a> SimBuilder<'a> {
         self.dir(core, variant).join("cold_sim")
     }
 
-    /// Rebuild when any source, the testbench, or cores.toml is newer than the
-    /// binary. Parameters live in cores.toml, so that last one is not optional.
-    fn stale(&self, core: &Core, variant: &Variant, sources: &[PathBuf]) -> bool {
-        let bin = self.binary(core, variant);
-        let Ok(t) = bin.metadata().and_then(|m| m.modified()) else { return true };
-        let mut inputs: Vec<PathBuf> = sources.to_vec();
-        inputs.push(self.root.join("cores.toml"));
-        inputs.push(self.root.join("rtl/cold_defs.svh"));
-        for f in ["cold_tb.cpp", "memory.h", "cold_events.h"] {
-            inputs.push(self.root.join("sim").join(f));
-        }
-        inputs.iter().any(|p| match p.metadata().and_then(|m| m.modified()) {
-            Ok(s) => s > t,
-            Err(_) => true,
-        })
+    /// Everything the simulator is made of. Parameters live in cores.toml, so
+    /// that one is an input too: a variant is a rebuild, not just a flag.
+    fn inputs(&self, sources: &[PathBuf]) -> Vec<PathBuf> {
+        const OWN: &[&str] = &[
+            "cores.toml",
+            "rtl/cold_defs.svh",
+            "sim/cold_tb.cpp",
+            "sim/memory.h",
+            "sim/cold_events.h",
+        ];
+        sources.iter().cloned().chain(OWN.iter().map(|f| self.root.join(f))).collect()
     }
 
     pub fn build(&self, core: &Core, variant: &Variant) -> Result<PathBuf> {
         let sources = core.sources(&self.root)?;
         if sources.is_empty() {
-            return Err(anyhow::anyhow!("core `{}` has no .sv files in {}", core.name, core.dir));
+            return Err(Error::NoSources { core: core.name.clone(), dir: core.dir.clone() });
         }
         let bin = self.binary(core, variant);
-        if !self.stale(core, variant, &sources) {
+        if !fs::stale(&bin, self.inputs(&sources)) {
             return Ok(bin);
         }
 
         let dir = self.dir(core, variant);
-        std::fs::create_dir_all(&dir)?;
+        fs::create_dir(&dir)?;
 
         let mut cflags = format!("-O2 -std=c++17 -I{}", self.root.join("sim").display());
         if self.trace {
@@ -86,19 +80,7 @@ impl<'a> SimBuilder<'a> {
         }
         cmd.args(&sources).arg(self.root.join("sim/cold_tb.cpp"));
 
-        if self.verbose {
-            eprintln!("+ {}", pretty(&cmd));
-        }
-        let out = cmd.output()?;
-        if !out.status.success() {
-            return Err(anyhow::anyhow!(
-                "verilating {}/{} failed:\n{}{}",
-                core.name,
-                variant.name,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
+        cmd::run(&mut cmd, self.verbose)?;
         Ok(bin)
     }
 }
@@ -117,7 +99,9 @@ pub struct RunOptions {
 }
 
 impl RunOptions {
-    pub fn from_config(cfg: &Config) -> RunOptions {
+    /// The defaults from cores.toml; the command line then overrides what it
+    /// was asked to.
+    pub fn new(cfg: &Config) -> RunOptions {
         RunOptions {
             json: None,
             vcd: None,
@@ -146,7 +130,7 @@ pub fn run(
     variant: &str,
     opt: &RunOptions,
     verbose: bool,
-) -> Result<RunResult, String> {
+) -> Result<RunResult> {
     let mut cmd = Command::new(sim);
     cmd.arg(elf)
         .args(["--core", core, "--variant", variant])
@@ -163,23 +147,19 @@ pub fn run(
     if opt.quiet {
         cmd.arg("--quiet");
     }
-    if let Some(p) = &opt.json {
-        std::fs::create_dir_all(p.parent().unwrap()).ok();
-        cmd.arg("--json").arg(p);
-    }
-    if let Some(p) = &opt.vcd {
-        std::fs::create_dir_all(p.parent().unwrap()).ok();
-        cmd.arg("--vcd").arg(p);
-    }
-    if let Some(p) = &opt.commit_log {
-        std::fs::create_dir_all(p.parent().unwrap()).ok();
-        cmd.arg("--commit-log").arg(p);
+    // The simulator writes these itself, but it will not make the directory.
+    for (flag, path) in
+        [("--json", &opt.json), ("--vcd", &opt.vcd), ("--commit-log", &opt.commit_log)]
+    {
+        if let Some(path) = path {
+            if let Some(parent) = path.parent() {
+                fs::create_dir(parent)?;
+            }
+            cmd.arg(flag).arg(path);
+        }
     }
 
-    if verbose {
-        eprintln!("+ {}", pretty(&cmd));
-    }
-    let out = cmd.output().map_err(|e| format!("{}: {e}", sim.display()))?;
+    let out = cmd::output(&mut cmd, verbose)?;
     // A simulator that died before writing its JSON leaves the previous run's
     // file behind, and a stale row in a comparison table is worse than a gap.
     let report = opt
@@ -251,9 +231,8 @@ impl Counters {
 }
 
 impl Report {
-    pub fn load(path: &Path) -> Result<Report, String> {
-        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    pub fn load(path: &Path) -> Result<Report> {
+        fs::read_json(path)
     }
 
     /// The numbers a benchmark actually wants compared: the region of interest
@@ -286,9 +265,7 @@ pub struct Event {
 /// A file that will not parse gives an empty table rather than an error: this
 /// is decoration for a run that already happened.
 pub fn event_table(root: &Path) -> Vec<Event> {
-    let Ok(text) = std::fs::read_to_string(root.join("sim/cold_events.h")) else {
-        return Vec::new();
-    };
+    let Ok(text) = fs::read(&root.join("sim/cold_events.h")) else { return Vec::new() };
     let mut out = Vec::new();
     for line in text.lines() {
         let t = line.trim();
@@ -311,7 +288,7 @@ pub fn event_table(root: &Path) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
+    use crate::tree::Tree;
 
     const TABLE: &str = r#"
 static const EventInfo kEvents[] = {
@@ -321,34 +298,33 @@ static const EventInfo kEvents[] = {
 "#;
 
     #[test]
-    fn the_event_table_is_read_with_its_help_text() {
-        let t = TempDir::new("events");
-        t.write("sim/cold_events.h", TABLE);
-        let ev = event_table(t.path());
-        assert_eq!(ev.len(), 2);
-        assert_eq!(ev[0].name, "stall_fetch");
-        assert_eq!(ev[0].help, "cycles decode was starved by the fetch unit");
-        assert!(ev[0].is_cycle, "a stall is counted in cycles");
-        assert_eq!(ev[1].name, "branch_miss");
-        assert!(!ev[1].is_cycle, "a mispredict is counted in events");
+    fn events_are_read_with_their_help_text() {
+        let tree = Tree::new();
+        tree.write("sim/cold_events.h", TABLE);
+        let events = event_table(tree.path());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].name, "stall_fetch");
+        assert_eq!(events[0].help, "cycles decode was starved by the fetch unit");
+        assert!(events[0].is_cycle, "a stall is counted in cycles");
+        assert_eq!(events[1].name, "branch_miss");
+        assert!(!events[1].is_cycle, "a mispredict is counted in events");
     }
 
     /// It decorates a run that already produced numbers, so it never fails.
     #[test]
-    fn a_table_that_is_not_there_is_empty_rather_than_an_error() {
-        let t = TempDir::new("events-missing");
-        assert!(event_table(t.path()).is_empty());
+    fn absent_table_is_empty_rather_than_an_error() {
+        assert!(event_table(Tree::new().path()).is_empty());
     }
 
     /// The repository's own table, which is what every `--events` run prints.
     #[test]
-    fn every_event_in_this_repository_explains_itself() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("harness/..");
-        let ev = event_table(root);
-        assert!(ev.len() >= 18, "{} events", ev.len());
-        for e in &ev {
-            assert!(!e.help.is_empty(), "{} has help text", e.name);
+    fn every_event_here_explains_itself() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let events = event_table(root);
+        assert!(events.len() >= 18, "{} events", events.len());
+        for event in &events {
+            assert!(!event.help.is_empty(), "{} has help text", event.name);
         }
-        assert!(ev.iter().any(|e| e.is_cycle) && ev.iter().any(|e| !e.is_cycle));
+        assert!(events.iter().any(|e| e.is_cycle) && events.iter().any(|e| !e.is_cycle));
     }
 }

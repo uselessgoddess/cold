@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::Result;
+use crate::{Error, Result, fs};
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
@@ -141,15 +141,9 @@ impl std::fmt::Display for Param {
 impl Core {
     /// Every .sv file in the core's directory, sorted so that a rebuild with
     /// unchanged sources produces byte-identical commands.
-    pub fn sources(&self, root: &Path) -> std::io::Result<Vec<PathBuf>> {
-        let dir = root.join(&self.dir);
-        let mut out: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().map(|x| x == "sv").unwrap_or(false))
-            .collect();
-        out.sort();
-        Ok(out)
+    pub fn sources(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let entries = fs::entries(&root.join(&self.dir))?;
+        Ok(entries.into_iter().filter(|p| p.extension().is_some_and(|x| x == "sv")).collect())
     }
 
     pub fn variant(&self, name: &str) -> Option<&Variant> {
@@ -159,25 +153,46 @@ impl Core {
     pub fn default_variant(&self) -> Option<&Variant> {
         self.variants.iter().find(|v| v.default).or_else(|| self.variants.first())
     }
+
+    /// The variants a command was asked for: the named ones, every one for
+    /// `all`, or the default when the command line said nothing.
+    pub fn pick(&self, names: &[String]) -> Result<Vec<&Variant>> {
+        if names.iter().any(|n| n == "all") {
+            return Ok(self.variants.iter().collect());
+        }
+        if names.is_empty() {
+            let default = self
+                .default_variant()
+                .ok_or_else(|| Error::NoVariants { core: self.name.clone() })?;
+            return Ok(vec![default]);
+        }
+        names
+            .iter()
+            .map(|n| {
+                self.variant(n).ok_or_else(|| Error::NoSuchVariant {
+                    core: self.name.clone(),
+                    variant: n.clone(),
+                })
+            })
+            .collect()
+    }
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config> {
-        let text = std::fs::read_to_string(path)?;
-        let cfg: Config = toml::from_str(&text)?;
+        let cfg: Config = fs::read_toml(path)?;
 
         for core in &cfg.cores {
             if core.variants.is_empty() {
-                return Err(anyhow::anyhow!("core `{}` has no variants", core.name));
+                return Err(Error::NoVariants { core: core.name.clone() });
             }
             let mut seen = std::collections::BTreeSet::new();
-            for v in &core.variants {
-                if !seen.insert(&v.name) {
-                    return Err(anyhow::anyhow!(
-                        "core `{}` has two variants named `{}`",
-                        core.name,
-                        v.name
-                    ));
+            for variant in &core.variants {
+                if !seen.insert(&variant.name) {
+                    return Err(Error::DuplicateVariant {
+                        core: core.name.clone(),
+                        variant: variant.name.clone(),
+                    });
                 }
             }
         }
@@ -187,7 +202,26 @@ impl Config {
     pub fn core(&self, name: &str) -> Option<&Core> {
         self.cores.iter().find(|c| c.name == name)
     }
+
+    /// The designs a command works on: one core or every core, each crossed
+    /// with the variants asked for.
+    pub fn select(&self, core: Option<&str>, variants: &[String]) -> Result<Vec<Design<'_>>> {
+        let cores = match core {
+            Some(name) => vec![self.core(name).ok_or_else(|| Error::NoSuchCore(name.into()))?],
+            None if self.cores.is_empty() => return Err(Error::NoCores),
+            None => self.cores.iter().collect(),
+        };
+        let mut picks = Vec::new();
+        for core in cores {
+            picks.extend(core.pick(variants)?.into_iter().map(|variant| (core, variant)));
+        }
+        Ok(picks)
+    }
 }
+
+/// A core and one of its variants: the unit everything downstream builds,
+/// runs, synthesises and reports on.
+pub type Design<'a> = (&'a Core, &'a Variant);
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -195,28 +229,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
+    use crate::tree::Tree;
 
-    fn load(text: &str) -> Config {
-        let t = TempDir::new("cores");
-        Config::load(&t.write("cores.toml", text)).unwrap()
+    fn load(text: &str) -> Result<Config> {
+        Config::load(&Tree::new().write("cores.toml", text))
     }
 
-    #[test]
-    fn a_config_with_no_sections_is_all_defaults() {
-        let cfg = load("");
-        assert_eq!(cfg.defaults.mem_base, 0x8000_0000);
-        assert_eq!(cfg.defaults.imem_latency, 1);
-        assert_eq!(cfg.synth.ns_per_level, 0.045);
-        assert_eq!(cfg.energy.pj_per_instret, 6.0);
-        assert!(cfg.cores.is_empty());
-    }
-
-    #[test]
-    fn a_section_overrides_only_what_it_names() {
-        let cfg = load("[defaults]\nimem_latency = 3\n");
-        assert_eq!(cfg.defaults.imem_latency, 3);
-        assert_eq!(cfg.defaults.dmem_latency, 1, "the rest keep their defaults");
+    fn names(picks: &[Design<'_>]) -> Vec<String> {
+        picks.iter().map(|(c, v)| format!("{}/{}", c.name, v.name)).collect()
     }
 
     const TWO: &str = r#"
@@ -235,63 +255,142 @@ mod tests {
     "#;
 
     #[test]
-    fn the_default_variant_is_the_one_that_says_so() {
-        let cfg = load(TWO);
-        let core = cfg.core("frost").expect("frost");
-        assert_eq!(core.default_variant().expect("a default").name, "base");
-        assert_eq!(core.variant("nomuldiv").expect("nomuldiv").name, "nomuldiv");
-        assert!(core.variant("nosuch").is_none());
-        assert!(cfg.core("nosuch").is_none());
+    fn empty_config_is_all_defaults() -> Result<()> {
+        let cfg = load("")?;
+        assert_eq!(cfg.defaults.mem_base, 0x8000_0000);
+        assert_eq!(cfg.defaults.imem_latency, 1);
+        assert_eq!(cfg.synth.ns_per_level, 0.045);
+        assert_eq!(cfg.energy.pj_per_instret, 6.0);
+        assert!(cfg.cores.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn without_a_default_the_first_variant_is_it() {
-        let cfg = load(&TWO.replace("default = true", "")).expect("valid");
-        assert_eq!(cfg.cores[0].default_variant().expect("a default").name, "slowmd");
+    fn a_section_overrides_only_what_it_names() -> Result<()> {
+        let cfg = load("[defaults]\nimem_latency = 3\n")?;
+        assert_eq!(cfg.defaults.imem_latency, 3);
+        assert_eq!(cfg.defaults.dmem_latency, 1, "the rest keep their defaults");
+        Ok(())
+    }
+
+    #[test]
+    fn default_variant_is_the_one_marked() -> Result<()> {
+        let cfg = load(TWO)?;
+        let core = cfg.core("frost").unwrap();
+        assert_eq!(core.default_variant().unwrap().name, "base");
+        assert_eq!(core.variant("nomuldiv").unwrap().name, "nomuldiv");
+        assert!(core.variant("nosuch").is_none());
+        assert!(cfg.core("nosuch").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unmarked_falls_back_to_the_first_variant() -> Result<()> {
+        let cfg = load(&TWO.replace("default = true", ""))?;
+        assert_eq!(cfg.cores[0].default_variant().unwrap().name, "slowmd");
+        Ok(())
     }
 
     /// A variant without the M extension cannot run an rv32im binary, so the
     /// ISA is per variant and everything else shares one build.
     #[test]
-    fn the_isa_defaults_to_rv32im_and_a_variant_can_say_otherwise() {
-        let cfg = load(TWO).expect("valid");
-        let core = &cfg.cores[0];
+    fn isa_defaults_to_rv32im() -> Result<()> {
+        let core = &load(TWO)?.cores[0];
         assert_eq!(core.variant("base").unwrap().isa, "rv32im");
         assert_eq!(core.variant("nomuldiv").unwrap().isa, "rv32i");
+        Ok(())
     }
 
+    /// Verilator wants `-GMODE=lazy`, not `-GMODE="lazy"`.
     #[test]
-    fn parameters_print_the_way_verilator_and_yosys_want_them() {
-        let cfg = load(TWO).expect("valid");
+    fn params_print_unquoted() -> Result<()> {
+        let cfg = load(TWO)?;
         let params = &cfg.cores[0].variant("nomuldiv").unwrap().params;
         assert_eq!(params["MULDIV"].to_string(), "0");
         assert_eq!(params["MODE"].to_string(), "lazy");
+        Ok(())
     }
 
     #[test]
-    fn a_core_is_every_sv_file_in_its_directory_sorted() {
-        let t = TempDir::new("sources");
-        t.write("rtl/frost/z_alu.sv", "");
-        t.write("rtl/frost/a_core.sv", "");
-        t.write("rtl/frost/notes.md", "");
-        t.write("rtl/frost/cold_defs.svh", "");
-        let cfg = load(TWO).expect("valid");
-        let sources = cfg.cores[0].sources(t.path()).expect("reads the directory");
+    fn variantless_core_refused() {
+        let err = load("[[core]]\nname = \"frost\"\ndir = \"rtl/frost\"\n").unwrap_err();
+        assert!(matches!(err, Error::NoVariants { .. }), "{err}");
+    }
+
+    #[test]
+    fn duplicate_variant_refused() {
+        let err = load(&TWO.replace("name = \"nomuldiv\"", "name = \"base\"")).unwrap_err();
+        assert!(matches!(err, Error::DuplicateVariant { .. }), "{err}");
+    }
+
+    #[test]
+    fn selection_defaults_to_one_variant_of_every_core() -> Result<()> {
+        assert_eq!(names(&load(TWO)?.select(None, &[])?), ["frost/base"]);
+        Ok(())
+    }
+
+    #[test]
+    fn all_selects_every_variant_in_declaration_order() -> Result<()> {
+        let cfg = load(TWO)?;
+        let every = names(&cfg.select(None, &["all".into()])?);
+        assert_eq!(every, ["frost/slowmd", "frost/base", "frost/nomuldiv"]);
+        Ok(())
+    }
+
+    #[test]
+    fn named_variants_are_selected_in_the_order_asked_for() -> Result<()> {
+        let cfg = load(TWO)?;
+        let picks = cfg.select(Some("frost"), &["nomuldiv".into(), "base".into()])?;
+        assert_eq!(names(&picks), ["frost/nomuldiv", "frost/base"]);
+        Ok(())
+    }
+
+    #[test]
+    fn absent_core_refused() -> Result<()> {
+        let err = load(TWO)?.select(Some("nosuch"), &[]).unwrap_err();
+        assert!(matches!(err, Error::NoSuchCore(_)), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn absent_variant_refused() -> Result<()> {
+        let err = load(TWO)?.select(None, &["nosuch".into()]).unwrap_err();
+        assert!(matches!(err, Error::NoSuchVariant { .. }), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn coreless_config_refused() -> Result<()> {
+        let err = load("")?.select(None, &[]).unwrap_err();
+        assert!(matches!(err, Error::NoCores), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn sources_are_the_sv_files_sorted() -> Result<()> {
+        let tree = Tree::new();
+        tree.write("rtl/frost/z_alu.sv", "");
+        tree.write("rtl/frost/a_core.sv", "");
+        tree.write("rtl/frost/notes.md", "");
+        tree.write("rtl/frost/cold_defs.svh", "");
+        let sources = load(TWO)?.cores[0].sources(tree.path())?;
         let names: Vec<String> =
             sources.iter().map(|p| p.file_name().unwrap().to_string_lossy().into()).collect();
         // .svh is included by the .sv files, not compiled alongside them
         assert_eq!(names, ["a_core.sv", "z_alu.sv"]);
+        Ok(())
     }
 
     /// The repository's own cores.toml, which is the one every command reads.
     #[test]
-    fn the_repositorys_cores_toml_is_valid() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("harness/..");
-        let cfg = Config::load(&root.join("cores.toml")).expect("cores.toml loads");
+    fn the_repositorys_cores_toml_is_valid() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let cfg = Config::load(&root.join("cores.toml"))?;
         assert!(!cfg.cores.is_empty());
         for core in &cfg.cores {
             assert!(core.default_variant().is_some(), "{} has a default variant", core.name);
             assert!(root.join(&core.dir).is_dir(), "{} points at a directory", core.name);
         }
+        Ok(())
     }
 }

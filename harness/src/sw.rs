@@ -9,19 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Result, Toolchain};
-
-#[derive(Debug, Clone)]
-pub struct Needs {
-    /// "M" extension.
-    pub muldiv: bool,
-}
-
-impl Needs {
-    pub fn none() -> Self {
-        Self { muldiv: false }
-    }
-}
+use crate::{Result, Toolchain, cmd, fs};
 
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -31,7 +19,8 @@ pub struct Program {
     pub sources: Vec<PathBuf>,
     /// Extra include directories, for a multi-file benchmark that has its own.
     pub includes: Vec<PathBuf>,
-    pub needs: Needs,
+    /// Needs the M extension, so a variant without it cannot run this program.
+    pub muldiv: bool,
     /// A foreign suite that brings its own linker script and its own startup
     /// code. `None` means sw/common/link.ld plus crt0 and libcold, which is
     /// every program we write ourselves.
@@ -46,57 +35,45 @@ pub struct Program {
 /// in their own directory rather than mixed in with sw/tests.
 pub const RISCV_TESTS: &str = "riscv-tests";
 
-pub fn riscv_tests_dir(root: &Path) -> PathBuf {
+fn riscv_tests_dir(root: &Path) -> PathBuf {
     root.join("third_party").join(RISCV_TESTS)
 }
 
 /// Find the programs in one suite directory. A program is either a single
 /// source file, or a directory of sources named after the program.
-pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
+pub fn discover(root: &Path, suite: &str) -> Result<Vec<Program>> {
     let dir = root.join("sw").join(suite);
-    let mut out = Vec::new();
     if !dir.is_dir() {
-        return Ok(out);
+        return Ok(Vec::new());
     }
-    let mut entries: Vec<_> = std::fs::read_dir(&dir)?.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.path());
-
-    for e in entries {
-        let path = e.path();
-        if path.is_dir() {
-            let mut sources: Vec<PathBuf> = std::fs::read_dir(&path)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| is_source(p))
-                .collect();
-            sources.sort();
-            if sources.is_empty() {
-                continue;
-            }
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            out.push(Program {
-                needs: Needs { muldiv: sources.iter().any(|s| uses_muldiv(s)) },
-                name,
-                suite: suite.to_string(),
-                includes: vec![path.clone()],
-                sources,
-                link_script: None,
-                cflags: Vec::new(),
-            });
+    let mut out = Vec::new();
+    for path in fs::entries(&dir)? {
+        let (name, sources, includes) = if path.is_dir() {
+            (path.file_name(), sources_in(&path)?, vec![path.clone()])
         } else if is_source(&path) {
-            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-            out.push(Program {
-                needs: Needs { muldiv: uses_muldiv(&path) },
-                name,
-                suite: suite.to_string(),
-                sources: vec![path],
-                includes: vec![],
-                link_script: None,
-                cflags: Vec::new(),
-            });
+            (path.file_stem(), vec![path.clone()], Vec::new())
+        } else {
+            continue;
+        };
+        if sources.is_empty() {
+            continue;
         }
+        out.push(Program {
+            name: name.unwrap().to_string_lossy().into_owned(),
+            suite: suite.to_string(),
+            muldiv: sources.iter().any(|s| uses_muldiv(s)),
+            sources,
+            includes,
+            link_script: None,
+            cflags: Vec::new(),
+        });
     }
     Ok(out)
+}
+
+/// The compilable files directly in a directory, sorted.
+fn sources_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    Ok(fs::entries(dir)?.into_iter().filter(|p| is_source(p)).collect())
 }
 
 /// The official RISC-V instruction tests, if someone fetched them.
@@ -107,7 +84,7 @@ pub fn discover(root: &Path, suite: &str) -> std::io::Result<Vec<Program>> {
 /// like anything else. An absent third_party/riscv-tests is not an error --
 /// the harness has to work in a fresh clone -- so this returns no programs and
 /// `cold test` says where they went.
-pub fn riscv_tests(root: &Path) -> std::io::Result<Vec<Program>> {
+pub fn riscv_tests(root: &Path) -> Result<Vec<Program>> {
     let base = riscv_tests_dir(root);
     let env = base.join("env");
     let script = env.join("p/link.ld");
@@ -122,11 +99,7 @@ pub fn riscv_tests(root: &Path) -> std::io::Result<Vec<Program>> {
     let includes = vec![base.join("isa/macros/scalar"), env.join("p"), env];
 
     for set in ["rv32ui", "rv32um"] {
-        let dir = base.join("isa").join(set);
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut sources: Vec<PathBuf> =
-            entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| is_source(p)).collect();
-        sources.sort();
+        let Ok(sources) = sources_in(&base.join("isa").join(set)) else { continue };
         for src in sources {
             let stem = src.file_stem().unwrap().to_string_lossy().into_owned();
             out.push(Program {
@@ -135,7 +108,7 @@ pub fn riscv_tests(root: &Path) -> std::io::Result<Vec<Program>> {
                 // Everything under rv32um is the M extension by definition, and
                 // the sw/ heuristic would miss it: these files write `mul`
                 // through a macro, never as the first word of a line.
-                needs: Needs { muldiv: set == "rv32um" },
+                muldiv: set == "rv32um",
                 sources: vec![src],
                 includes: includes.clone(),
                 link_script: Some(script.clone()),
@@ -155,7 +128,7 @@ pub const COREMARK: &str = "coremark";
 /// EEMBC's sources are used untouched; everything platform-specific is in
 /// sw/coremark, which is what the run rules require and what makes the cycle
 /// count comparable to anyone else's. Returns one program or none.
-pub fn coremark(root: &Path) -> std::io::Result<Vec<Program>> {
+pub fn coremark(root: &Path) -> Result<Vec<Program>> {
     let base = root.join("third_party").join(COREMARK);
     let port = root.join("sw").join(COREMARK);
     let mut sources = vec![port.join("core_portme.c")];
@@ -175,7 +148,7 @@ pub fn coremark(root: &Path) -> std::io::Result<Vec<Program>> {
         // `cold compare` run; it validates its own CRCs on the way through,
         // which is more than most benchmarks do.
         suite: "bench".to_string(),
-        needs: Needs::none(),
+        muldiv: false,
         sources,
         includes: vec![port, base],
         link_script: None,
@@ -194,7 +167,7 @@ pub const DHRYSTONE: &str = "dhrystone";
 /// come from somewhere. Putting the port directory first on the include path
 /// also shadows riscv-tests' benchmarks/common/util.h, whose setStats talks to
 /// a host we do not have.
-pub fn dhrystone(root: &Path) -> std::io::Result<Vec<Program>> {
+pub fn dhrystone(root: &Path) -> Result<Vec<Program>> {
     let base = riscv_tests_dir(root).join("benchmarks").join(DHRYSTONE);
     let port = root.join("sw").join(DHRYSTONE);
     let mut sources = vec![port.join("dhry_portme.c")];
@@ -212,7 +185,7 @@ pub fn dhrystone(root: &Path) -> std::io::Result<Vec<Program>> {
         // timed loop -- but it runs on a core without the M extension too,
         // through libcold's software divide, which is the comparison worth
         // being able to make.
-        needs: Needs::none(),
+        muldiv: false,
         sources,
         includes: vec![port, base],
         link_script: None,
@@ -260,7 +233,7 @@ const EMBENCH_NEEDS_FLOAT: &[&str] = &["wikisort"];
 /// main() returns non-zero when verify_benchmark fails, which is exactly the
 /// verdict `cold bench` already reads -- so twenty of them arrive as twenty
 /// rows in the table rather than one number.
-pub fn embench(root: &Path) -> std::io::Result<Vec<Program>> {
+pub fn embench(root: &Path) -> Result<Vec<Program>> {
     let base = root.join("third_party").join(EMBENCH);
     let support = base.join("support");
     let port = root.join("sw").join(EMBENCH);
@@ -276,31 +249,22 @@ pub fn embench(root: &Path) -> std::io::Result<Vec<Program>> {
     let common =
         vec![port.join("boardsupport.c"), support.join("main.c"), support.join("beebsc.c")];
 
-    let mut dirs: Vec<PathBuf> =
-        std::fs::read_dir(&src)?.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-    dirs.sort();
-
     let mut out = Vec::new();
-    for dir in dirs {
+    for dir in fs::entries(&src)? {
         let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if !dir.is_dir() || EMBENCH_NEEDS_FLOAT.contains(&name.as_str()) {
             continue;
         }
-        let mut sources = common.clone();
-        let mut own: Vec<PathBuf> = std::fs::read_dir(&dir)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| is_source(p))
-            .collect();
+        let own = sources_in(&dir)?;
         if own.is_empty() {
             continue;
         }
-        own.sort();
+        let mut sources = common.clone();
         sources.extend(own);
         out.push(Program {
             name: format!("{EMBENCH}-{name}"),
             suite: "bench".to_string(),
-            needs: Needs::none(),
+            muldiv: false,
             sources,
             // The port first, so its stdio.h is the one found; then support/,
             // then the benchmark's own directory.
@@ -340,7 +304,7 @@ fn uses_muldiv(p: &Path) -> bool {
     if p.extension().and_then(|e| e.to_str()) != Some("S") {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(p) else { return false };
+    let Ok(text) = fs::read(p) else { return false };
     text.lines().any(|l| {
         let l = l.trim();
         ["mul", "mulh", "mulhu", "mulhsu", "div", "divu", "rem", "remu"]
@@ -370,25 +334,16 @@ impl<'a> SwBuilder<'a> {
             isa: isa.to_string(),
             opt: opt.to_string(),
             verbose,
-            stamp: newest(&root.join("sw")),
+            stamp: fs::newest(&root.join("sw")),
         }
     }
 
     /// `inputs` are the files the stamp cannot see: a foreign suite lives
     /// outside sw/, so re-fetching riscv-tests would otherwise leave every
     /// object it produced looking up to date.
-    fn fresh(&self, target: &Path, inputs: &[&Path]) -> bool {
-        let Ok(t) = target.metadata().and_then(|m| m.modified()) else { return false };
-        for i in inputs {
-            match i.metadata().and_then(|m| m.modified()) {
-                Ok(m) if m > t => return false,
-                _ => {}
-            }
-        }
-        match self.stamp {
-            Some(s) => s <= t,
-            None => true,
-        }
+    fn fresh(&self, target: &Path, inputs: Vec<PathBuf>) -> bool {
+        !fs::stale(target, inputs)
+            && self.stamp.is_none_or(|stamp| fs::modified(target).is_some_and(|t| stamp <= t))
     }
 
     pub fn out_dir(&self) -> PathBuf {
@@ -424,11 +379,11 @@ impl<'a> SwBuilder<'a> {
         extra_inc: &[PathBuf],
         extra_flags: &[String],
     ) -> Result<()> {
-        if self.fresh(obj, &[src]) {
+        if self.fresh(obj, vec![src.to_path_buf()]) {
             return Ok(());
         }
         if let Some(parent) = obj.parent() {
-            std::fs::create_dir_all(parent)?;
+            fs::create_dir(parent)?;
         }
         let mut cmd = Command::new(&self.tc.cc);
         cmd.args(self.cflags());
@@ -437,13 +392,13 @@ impl<'a> SwBuilder<'a> {
         }
         cmd.args(extra_flags);
         cmd.arg("-c").arg(src).arg("-o").arg(obj);
-        run(cmd, self.verbose)
+        cmd::run(&mut cmd, self.verbose)
     }
 
     fn link(&self, objs: &[PathBuf], elf: &Path, script: &Path) -> Result<()> {
-        let mut inputs: Vec<&Path> = objs.iter().map(|p| p.as_path()).collect();
-        inputs.push(script);
-        if self.fresh(elf, &inputs) {
+        let mut inputs = objs.to_vec();
+        inputs.push(script.to_path_buf());
+        if self.fresh(elf, inputs) {
             return Ok(());
         }
         let mut cmd = Command::new(&self.tc.ld);
@@ -452,7 +407,7 @@ impl<'a> SwBuilder<'a> {
             .arg("-o")
             .arg(elf)
             .args(objs);
-        run(cmd, self.verbose)
+        cmd::run(&mut cmd, self.verbose)
     }
 
     /// crt0 and the runtime, shared by every program with this ISA.
@@ -487,60 +442,12 @@ impl<'a> SwBuilder<'a> {
         }
 
         let elf = out.join(format!("{}.elf", prog.name));
-        std::fs::create_dir_all(elf.parent().unwrap())?;
+        fs::create_dir(elf.parent().unwrap())?;
         let script =
             prog.link_script.clone().unwrap_or_else(|| self.root.join("sw/common/link.ld"));
         self.link(&objs, &elf, &script)?;
         Ok(elf)
     }
-}
-
-fn run(mut cmd: Command, verbose: bool) -> Result<()> {
-    if verbose {
-        eprintln!("+ {}", pretty(&cmd));
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| anyhow::anyhow!("{}: {e}", cmd.get_program().to_string_lossy()))?;
-    if !out.status.success() {
-        return Err(anyhow::anyhow!(
-            "{}\n{}{}",
-            pretty(&cmd),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(())
-}
-
-pub fn pretty(cmd: &Command) -> String {
-    let mut s = cmd.get_program().to_string_lossy().into_owned();
-    for a in cmd.get_args() {
-        s.push(' ');
-        s.push_str(&a.to_string_lossy());
-    }
-    s
-}
-
-/// The newest modification time anywhere under a directory tree. Used to
-/// invalidate everything when a shared header or the linker script changes.
-pub fn newest(dir: &Path) -> Option<std::time::SystemTime> {
-    let mut newest = None;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else { continue };
-        for e in entries.filter_map(|e| e.ok()) {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(t) = p.metadata().and_then(|m| m.modified()) {
-                if newest.map(|n| t > n).unwrap_or(true) {
-                    newest = Some(t);
-                }
-            }
-        }
-    }
-    newest
 }
 
 // ---------------------------------------------------------------------------
@@ -555,15 +462,15 @@ pub fn newest(dir: &Path) -> Option<std::time::SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::TempDir;
+    use crate::tree::Tree;
 
     fn names(progs: &[Program]) -> Vec<String> {
         progs.iter().map(|p| p.name.clone()).collect()
     }
 
     #[test]
-    fn a_suite_is_files_and_directories_of_files() {
-        let t = TempDir::new("discover");
+    fn a_suite_is_files_and_directories_of_files() -> Result<()> {
+        let t = Tree::new();
         t.write("sw/tests/alu.c", "int main(void) { return 0; }\n");
         t.write("sw/tests/traps.S", "  li a0, 0\n");
         t.write("sw/tests/README.md", "not a program\n");
@@ -572,20 +479,21 @@ mod tests {
         t.write("sw/tests/pipeline/helper.h", "void h(void);\n");
         t.dir("sw/tests/notyet");
 
-        let progs = discover(t.path(), "tests").expect("discovers");
+        let progs = discover(t.path(), "tests")?;
         // sorted by path, and the empty directory and the readme are not programs
         assert_eq!(names(&progs), ["alu", "pipeline", "traps"]);
 
-        let dir_prog = &progs[1];
-        assert_eq!(dir_prog.sources.len(), 2, "the header is not compiled");
-        assert_eq!(dir_prog.includes, vec![t.path().join("sw/tests/pipeline")]);
+        let from_dir = &progs[1];
+        assert_eq!(from_dir.sources.len(), 2, "the header is not compiled");
+        assert_eq!(from_dir.includes, vec![t.path().join("sw/tests/pipeline")]);
         assert!(progs.iter().all(|p| p.suite == "tests" && p.link_script.is_none()));
+        Ok(())
     }
 
     #[test]
-    fn a_suite_that_is_not_there_is_not_an_error() {
-        let t = TempDir::new("discover-empty");
-        assert!(discover(t.path(), "tests").expect("no suite is fine").is_empty());
+    fn absent_suite_is_no_programs_rather_than_an_error() -> Result<()> {
+        assert!(discover(Tree::new().path(), "tests")?.is_empty());
+        Ok(())
     }
 
     /// An assembly program that writes `mul` is testing the hardware
@@ -593,87 +501,94 @@ mod tests {
     /// it has to be excluded from a core built without M. C is different: the
     /// compiler calls libcold's __mulsi3 and the program still means something.
     #[test]
-    fn assembly_that_uses_the_multiplier_says_so() {
-        let t = TempDir::new("muldiv");
+    fn assembly_that_uses_the_multiplier_says_so() -> Result<()> {
+        let t = Tree::new();
         t.write("sw/tests/mult.S", "  li a1, 3\n  mul a0, a1, a2\n  ret\n");
         t.write("sw/tests/adds.S", "  add a0, a1, a2\n  ret\n");
         // a mnemonic is a whole word: `mulberry` is a label, not a multiply
         t.write("sw/tests/label.S", "mulberry:\n  ret\n");
         t.write("sw/tests/calc.c", "int f(int a, int b) { return a * b / 3; }\n");
 
-        let progs = discover(t.path(), "tests").expect("discovers");
-        let by = |n: &str| progs.iter().find(|p| p.name == n).expect("program").needs.muldiv;
-        assert!(by("mult"));
-        assert!(!by("adds"));
-        assert!(!by("label"));
-        assert!(!by("calc"), "C reaches the soft multiply instead");
+        let progs = discover(t.path(), "tests")?;
+        let muldiv = |n: &str| progs.iter().find(|p| p.name == n).unwrap().muldiv;
+        assert!(muldiv("mult"));
+        assert!(!muldiv("adds"));
+        assert!(!muldiv("label"));
+        assert!(!muldiv("calc"), "C reaches the soft multiply instead");
+        Ok(())
     }
 
     // ---- the suites that come from elsewhere -------------------------------
 
     #[test]
-    fn the_fetched_suites_are_absent_in_a_fresh_clone() {
-        let t = TempDir::new("fresh");
-        assert!(riscv_tests(t.path()).expect("ok").is_empty());
-        assert!(coremark(t.path()).expect("ok").is_empty());
-        assert!(dhrystone(t.path()).expect("ok").is_empty());
-        assert!(embench(t.path()).expect("ok").is_empty());
+    fn the_fetched_suites_are_absent_in_a_fresh_clone() -> Result<()> {
+        let t = Tree::new();
+        assert!(riscv_tests(t.path())?.is_empty());
+        assert!(coremark(t.path())?.is_empty());
+        assert!(dhrystone(t.path())?.is_empty());
+        assert!(embench(t.path())?.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn riscv_tests_are_named_after_their_set() {
-        let t = TempDir::new("riscv-tests");
+    fn riscv_tests_are_named_after_their_set() -> Result<()> {
+        let t = Tree::new();
         t.write("third_party/riscv-tests/env/p/link.ld", "SECTIONS { }\n");
         t.write("third_party/riscv-tests/isa/rv32ui/add.S", "");
         t.write("third_party/riscv-tests/isa/rv32ui/sub.S", "");
         t.write("third_party/riscv-tests/isa/rv32ui/Makefrag", "not a test\n");
         t.write("third_party/riscv-tests/isa/rv32um/mul.S", "");
 
-        let progs = riscv_tests(t.path()).expect("discovers");
+        let progs = riscv_tests(t.path())?;
         assert_eq!(names(&progs), ["rv32ui-p-add", "rv32ui-p-sub", "rv32um-p-mul"]);
         assert!(progs.iter().all(|p| p.suite == RISCV_TESTS && p.link_script.is_some()));
         // rv32um is the M extension by definition, and its sources reach the
         // instruction through a macro the sw/ heuristic would never see
-        assert_eq!(progs.iter().filter(|p| p.needs.muldiv).count(), 1);
-        assert!(progs[2].needs.muldiv);
+        assert_eq!(
+            progs.iter().filter(|p| p.muldiv).map(|p| &p.name).collect::<Vec<_>>(),
+            ["rv32um-p-mul"]
+        );
+        Ok(())
     }
 
     #[test]
-    fn coremark_needs_all_five_of_its_sources() {
-        let t = TempDir::new("coremark");
+    fn coremark_needs_all_five_of_its_sources() -> Result<()> {
+        let t = Tree::new();
         t.write("sw/coremark/core_portme.c", "");
         for f in ["core_main.c", "core_list_join.c", "core_matrix.c", "core_state.c"] {
             t.write(&format!("third_party/coremark/{f}"), "");
         }
         // four of five: a half-fetched tree is no benchmark rather than a
         // benchmark that fails to link
-        assert!(coremark(t.path()).expect("ok").is_empty());
+        assert!(coremark(t.path())?.is_empty());
 
         t.write("third_party/coremark/core_util.c", "");
-        let progs = coremark(t.path()).expect("ok");
+        let progs = coremark(t.path())?;
         assert_eq!(names(&progs), [COREMARK]);
         assert_eq!(progs[0].suite, "bench");
         assert_eq!(progs[0].sources.len(), 6, "the port plus the five");
         // the port comes first on the include path, so its headers win
         assert_eq!(progs[0].includes[0], t.path().join("sw/coremark"));
+        Ok(())
     }
 
     #[test]
-    fn dhrystone_comes_from_the_riscv_tests_checkout() {
-        let t = TempDir::new("dhrystone");
+    fn dhrystone_comes_from_the_riscv_tests_checkout() -> Result<()> {
+        let t = Tree::new();
         t.write("sw/dhrystone/dhry_portme.c", "");
         t.write("third_party/riscv-tests/benchmarks/dhrystone/dhrystone_main.c", "");
         t.write("third_party/riscv-tests/benchmarks/dhrystone/dhrystone.c", "");
 
-        let progs = dhrystone(t.path()).expect("ok");
+        let progs = dhrystone(t.path())?;
         assert_eq!(names(&progs), [DHRYSTONE]);
         // the C of 1984 needs the compiler told, and only for this program
-        assert!(progs[0].cflags.contains(&"-Wno-implicit-int".to_string()));
+        assert!(progs[0].cflags.iter().any(|f| f == "-Wno-implicit-int"));
         assert_eq!(progs[0].includes[0], t.path().join("sw/dhrystone"));
+        Ok(())
     }
 
-    fn embench_tree() -> TempDir {
-        let t = TempDir::new("embench");
+    fn embench_tree() -> Tree {
+        let t = Tree::new();
         t.write("sw/embench/boardsupport.c", "");
         t.write("sw/embench/stdio.h", "");
         t.write("third_party/embench/support/main.c", "");
@@ -685,9 +600,9 @@ mod tests {
     }
 
     #[test]
-    fn embench_is_one_program_per_directory() {
+    fn embench_is_one_program_per_directory() -> Result<()> {
         let t = embench_tree();
-        let progs = embench(t.path()).expect("discovers");
+        let progs = embench(t.path())?;
         assert_eq!(names(&progs), ["embench-crc32", "embench-nettle-aes"]);
 
         let p = &progs[0];
@@ -700,25 +615,26 @@ mod tests {
         assert_eq!(p.includes[0], t.path().join("sw/embench"));
         assert!(p.cflags.iter().any(|f| f == "-DGLOBAL_SCALE_FACTOR=1"));
         assert!(p.cflags.iter().any(|f| f == "-DWARMUP_HEAT=0"));
+        Ok(())
     }
 
     /// wikisort takes the square root of a double, which needs compiler-rt or
     /// libgcc, and this repository links neither on purpose.
     #[test]
-    fn embench_leaves_out_the_benchmark_that_cannot_link() {
+    fn embench_leaves_out_the_benchmark_that_cannot_link() -> Result<()> {
         let t = embench_tree();
         t.write("third_party/embench/src/wikisort/wikisort.c", "");
-        let progs = embench(t.path()).expect("discovers");
-        assert!(!names(&progs).contains(&"embench-wikisort".to_string()));
-        assert_eq!(progs.len(), 2);
+        assert_eq!(names(&embench(t.path())?), ["embench-crc32", "embench-nettle-aes"]);
+        Ok(())
     }
 
     /// A benchmark whose sources are not there at all is not an empty program.
     #[test]
-    fn embench_skips_a_directory_with_no_sources() {
+    fn embench_skips_a_directory_with_no_sources() -> Result<()> {
         let t = embench_tree();
         t.dir("third_party/embench/src/empty");
         t.write("third_party/embench/src/README.md", "");
-        assert_eq!(embench(t.path()).expect("discovers").len(), 2);
+        assert_eq!(embench(t.path())?.len(), 2);
+        Ok(())
     }
 }
