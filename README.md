@@ -46,6 +46,8 @@ Everything is built on demand, so there is no configure step and no makefile to
 learn; `./cold` builds the harness itself the first time you run it. Only clang,
 lld and verilator are required. yosys is needed for the area, frequency and
 energy columns, and without it those columns print `-` rather than a guess.
+OpenROAD is needed only by `./cold place`, which turns the design into a
+floorplan and measures it -- see [docs/physical.md](docs/physical.md).
 
 Three optional fetches make the suites real, and each is a pinned git clone:
 
@@ -53,7 +55,7 @@ Three optional fetches make the suites real, and each is a pinned git clone:
 ./sw/fetch-riscv-tests.sh   # the official ISA tests, and Dhrystone
 ./sw/fetch-coremark.sh      # CoreMark
 ./sw/fetch-embench.sh       # Embench IoT: eighteen more workloads
-./synth/fetch-liberty.sh    # a standard cell library, for area in square microns
+./synth/fetch-platform.sh nangate45   # a cell library and its geometry: real area, and a layout
 ```
 
 ## What you get
@@ -65,6 +67,7 @@ Three optional fetches make the suites real, and each is a pinned git clone:
 | `./cold test` | does it still obey the ISA -- sw/tests plus riscv-tests |
 | `./cold bench` | cycles, IPC, modelled time and energy per benchmark |
 | `./cold synth` | gates, flops, logic depth, modelled frequency |
+| `./cold place` | the same design as a chip: die area, measured slack, power, and a layout to look at |
 | `./cold compare a b c` | all of the above, every variant side by side |
 | `./cold run prog.elf` | one program, with `--vcd` for a waveform and `--commit-log` for a trace |
 | `./cold dis prog.elf` | the disassembly, without hunting for the right objdump |
@@ -121,6 +124,8 @@ The point of the harness is that the interesting experiments are cheap to try:
   run flows through them
 - [docs/metrics.md](docs/metrics.md) -- every number the harness prints, how it
   was obtained, and how much to trust it
+- [docs/physical.md](docs/physical.md) -- `cold place`: what the design costs
+  once it is a floorplan, and how to look at it
 - [docs/adding-a-core.md](docs/adding-a-core.md) -- adding a variant, a core, a
   benchmark or a counter
 
@@ -130,7 +135,8 @@ The point of the harness is that the interesting experiments are cheap to try:
 rtl/          the cores. rtl/cold_defs.svh is shared; rtl/core/frost is one core
 sim/          the C++ testbench: memory, MMIO device, probe counters, JSON report
 sw/           bare-metal software: runtime, ISA tests, benchmarks, fetch scripts
-synth/        the yosys flow's inputs
+synth/        the yosys flow's inputs, the platforms `cold place` knows, and the
+              scripts that fetch a process
 harness/      the `cold` command, in Rust: a library, and a CLI over it
 docs/         the documents above
 experiments/  scripts kept from investigations, reusable as examples
