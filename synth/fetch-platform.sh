@@ -6,7 +6,10 @@
 set -e
 cd "$(dirname "$0")/.."
 
-base=https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms
+# Pinned, like every other fetch script here: a platform that changes under a
+# repository is a set of numbers nobody can reproduce.
+rev=${COLD_ORFS_REV:-02608ee8e3f1b49741bf2b3931a68bdddd631c2a}
+base=https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/$rev/flow/platforms
 
 nangate45_desc="Nangate 45nm open cell library (FreePDK45)"
 nangate45_files="lib/NangateOpenCellLibrary_typical.lib
