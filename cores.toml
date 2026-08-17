@@ -52,6 +52,16 @@ ns_per_level = 0.030
 "$_SDFFCE_PP1P_" = 7.0
 "$_SDFFCE_PN1P_" = 7.0
 
+# The floorplan `cold place` asks OpenROAD for. Only the choices are here: the
+# names a process fixes -- sites, tie cells, routing layers -- are in
+# synth/platforms.toml, next to the files they name.
+[place]
+utilization  = 40.0   # percent of the core the cells are asked to fill
+aspect_ratio = 1.0    # core width over height
+core_space   = 2.0    # microns between the core and the die edge, where the pins go
+density      = 0.0    # what placement spreads to; 0 means the platform's own value
+io_delay_pct = 20.0   # share of the period an input is late by and an output must beat
+
 # Order-of-magnitude energy model for 45nm.
 [energy]
 pj_per_kge_cycle = 0.60   # clock tree + leakage, per 1000 gate equivalents per cycle

@@ -85,6 +85,33 @@ pub enum Error {
 
     #[error("synth/lib holds a liberty file but yosys reported no chip area; see the log")]
     NoChipArea,
+
+    /// Placement needs cells with a size, so it needs the library synthesis
+    /// mapped to. Without one there is a netlist of yosys's own gates, which
+    /// no process has ever manufactured.
+    #[error(
+        "synth/lib holds no liberty file; `cold place` needs one\n\nrun `synth/fetch-platform.sh nangate45`"
+    )]
+    NoLiberty,
+
+    #[error(
+        "no platform in synth/platforms.toml is built from `{library}`\n\nthe libraries it knows: {known}"
+    )]
+    UnknownPlatform { library: String, known: String },
+
+    #[error(
+        "platform `{platform}` is missing files:\n{missing}\n\nrun `synth/fetch-platform.sh {platform}`"
+    )]
+    PlatformFiles { platform: String, missing: String },
+
+    #[error("no netlist for {core}/{variant}; run `cold synth` first")]
+    NoNetlist { core: String, variant: String },
+
+    #[error("openroad failed for {core}/{variant}; see {}", log.display())]
+    OpenRoad { core: String, variant: String, log: PathBuf },
+
+    #[error("openroad produced no floorplan; see the log")]
+    NoLayout,
 }
 
 fn list(probes: &[Probe]) -> String {

@@ -90,6 +90,29 @@ pub enum Command {
     },
     /// map the design to gates and report area and depth
     Synth,
+    /// place and route the design, and report what it costs as a chip
+    Place {
+        /// the clock to constrain against, in MHz (default: what `cold synth` predicts)
+        #[arg(long, value_name = "MHZ")]
+        clock: Option<f64>,
+
+        /// percent of the core the cells should fill
+        #[arg(long, value_name = "PCT")]
+        utilization: Option<f64>,
+
+        /// what global placement spreads cells to, 0 to 1 (default: the platform's)
+        #[arg(long)]
+        density: Option<f64>,
+
+        /// route every wire for real, not just estimate it -- slow, and the only
+        /// way to find out whether it fits
+        #[arg(long)]
+        route: bool,
+
+        /// open the finished layout in OpenROAD's GUI instead of printing a table
+        #[arg(long)]
+        gui: bool,
+    },
     /// one table, every metric, every variant side by side
     Compare {
         /// variants to compare (default: every variant of the selected core)

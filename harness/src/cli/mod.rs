@@ -2,6 +2,7 @@ mod args;
 mod compare;
 mod events;
 mod harness;
+mod place;
 
 use anyhow::Result;
 pub use args::Cli;
@@ -21,6 +22,9 @@ pub fn run(cli: Cli) -> Result<bool> {
         Command::Test { programs } => cold.test(&programs),
         Command::Bench { programs } => cold.bench(&programs),
         Command::Synth => cold.synth(),
+        Command::Place { clock, utilization, density, route, gui } => {
+            cold.place(&place::PlaceArgs { clock, utilization, density, route, gui })
+        }
         Command::Compare { variants } => cold.compare(&variants),
         Command::Run { program, vcd, commit_log } => cold.run_one(&program, vcd, commit_log),
         Command::Dis { program } => cold.dis(&program),

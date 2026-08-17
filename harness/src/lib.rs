@@ -10,6 +10,7 @@ pub mod config;
 pub mod doctor;
 mod error;
 mod fs;
+pub mod place;
 pub mod report;
 pub mod sim;
 pub mod sw;
