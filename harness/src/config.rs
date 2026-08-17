@@ -15,6 +15,8 @@ pub struct Config {
     #[serde(default)]
     pub synth: Synth,
     #[serde(default)]
+    pub place: Place,
+    #[serde(default)]
     pub energy: Energy,
     #[serde(default, rename = "core")]
     pub cores: Vec<Core>,
@@ -77,6 +79,43 @@ impl Default for Energy {
             pj_per_mul: 5.0,
             pj_per_div: 2.0,
             pj_per_flush: 3.0,
+        }
+    }
+}
+
+/// What the floorplan asks for before OpenROAD finds out what it can give.
+/// The names a process fixes -- sites, layers, tie cells -- are in
+/// synth/platforms.toml; what is here is a choice, and every one of them can be
+/// overridden on the command line for one run.
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    /// Percent of the core the cells are asked to fill. Low enough that the
+    /// router has room; the design area is measured either way, so this decides
+    /// how big the die is, not how big the design is.
+    pub utilization: f64,
+    /// Core width over height.
+    pub aspect_ratio: f64,
+    /// Microns between the core and the die edge, where the pins go.
+    pub core_space: f64,
+    /// What global placement spreads cells to. Zero means "whatever the
+    /// platform says", which is the only value that is right for both a 45nm
+    /// library and a 130nm one.
+    pub density: f64,
+    /// The share of the clock period an input is already late by, and an output
+    /// must arrive before, so that the paths through the pins are constrained
+    /// like paths in a real chip rather than left free.
+    pub io_delay_pct: f64,
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Place {
+            utilization: 40.0,
+            aspect_ratio: 1.0,
+            core_space: 2.0,
+            density: 0.0,
+            io_delay_pct: 20.0,
         }
     }
 }

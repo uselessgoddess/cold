@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::config::Config;
 use crate::toolchain::Probe;
-use crate::{Error, Result, fs, sw, synth, toolchain};
+use crate::{Error, Result, fs, place, sw, synth, toolchain};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -113,12 +113,28 @@ fn fetched(root: &Path) -> Vec<Check> {
             "sw/fetch-embench.sh adds eighteen small real workloads",
         ),
         optional(
+            "process",
+            processes(root),
+            "the geometry `cold place` puts the cells on",
+            "`cold place` needs LEF and tracks too; synth/fetch-platform.sh nangate45 adds them",
+        ),
+        optional(
             "cell library",
             liberty.map(|l| l.file_name().unwrap_or_default().to_string_lossy().into_owned()),
             "area in square microns",
             "area in NAND2 equivalents; synth/fetch-liberty.sh adds one",
         ),
     ]
+}
+
+/// The platforms whose files are all on disk. A platform is not a name in
+/// synth/platforms.toml -- it is the LEF, the tracks and the RC file the name
+/// points at, and half of them is not a platform anyone can place on.
+fn processes(root: &Path) -> Option<String> {
+    let table = place::platforms(root).ok()?;
+    let ready: Vec<&str> =
+        table.values().filter(|p| p.missing(root).is_empty()).map(|p| p.name.as_str()).collect();
+    (!ready.is_empty()).then(|| ready.join(", "))
 }
 
 fn optional(name: &str, found: Option<String>, here: &str, elsewhere: &str) -> Check {

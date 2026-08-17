@@ -66,6 +66,13 @@ pub fn out_path(root: &Path, core: &str, variant: &str) -> PathBuf {
     root.join("build/synth").join(core).join(variant).join("synth.json")
 }
 
+/// The library-mapped netlist, written whenever there was a library to map to.
+/// `cold place` reads it, and nothing else does -- it is the one artefact of
+/// synthesis that is a design rather than a number.
+pub fn netlist_path(root: &Path, core: &str, variant: &str) -> PathBuf {
+    root.join("build/synth").join(core).join(variant).join("netlist.v")
+}
+
 /// A liberty file, if someone fetched one. Optional on purpose: the harness
 /// has to produce an area number on a machine with nothing but yosys.
 pub fn liberty(root: &Path) -> Option<PathBuf> {
@@ -90,7 +97,12 @@ pub fn synth(
         lib.as_ref().map(|l| l.file_name().unwrap_or_default().to_string_lossy().into());
     let inputs =
         sources.iter().cloned().chain([root.join("cores.toml"), root.join("rtl/cold_defs.svh")]);
-    if !force && !fs::stale(&json, inputs) {
+    // A netlist that is not there is a reason to run again, even when every
+    // number is cached: it is what `cold place` needs, and it costs a yosys run
+    // to get back.
+    let netlist = netlist_path(root, &core.name, &variant.name);
+    let have_netlist = lib.is_none() || netlist.exists();
+    if !force && have_netlist && !fs::stale(&json, inputs) {
         // Adding or removing a library changes the answer, and neither touches
         // a source file, so mtimes alone would not notice.
         match fs::read_json::<SynthResult>(&json) {
@@ -131,6 +143,14 @@ pub fn synth(
         script.push_str(&format!(
             "dfflibmap -liberty {lib}\nabc -liberty {lib}\nopt_clean\nstat -liberty {lib}\n",
             lib = l.display()
+        ));
+        // The netlist `cold place` reads. `-noattr` and friends keep it to the
+        // Verilog subset OpenROAD's reader accepts; without them yosys writes
+        // attributes and expressions it is happy to read back and nothing else
+        // is.
+        script.push_str(&format!(
+            "write_verilog -noattr -noexpr -nohex -nodec {}\n",
+            netlist.display()
         ));
     }
 

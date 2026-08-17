@@ -9,6 +9,11 @@
 # puts them here and `cold synth` picks up whatever it finds.
 /synth/lib/
 
+# The geometry that goes with them -- LEF, tracks and layer RC, fetched by
+# synth/fetch-platform.sh. The names `cold place` needs are in
+# synth/platforms.toml, which is small and is checked in.
+/synth/pdk/
+
 # Rust
 /harness/target/
 

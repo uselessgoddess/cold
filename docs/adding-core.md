@@ -24,7 +24,7 @@ that is how `nomuldiv` gets a software multiply.
 Then:
 
 ```sh
-./cold test -v bht1k          # still obeys the ISA?
+./cold test -V bht1k          # still obeys the ISA?
 ./cold compare base bht1k     # was it worth it?
 ```
 

@@ -49,6 +49,62 @@ jobs:
       - run: cargo clippy --manifest-path harness/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path harness/Cargo.toml
 
+  # Placement pulls a two-gigabyte image and takes minutes per variant, which is
+  # not a price every push should pay -- so it is opt-in, and the thing it
+  # guards is that the generated Tcl still matches the tools it is generated
+  # for. The unit tests cover everything below that line on every push.
+  place:
+    name: place (openroad, nangate45)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends yosys
+          docker pull openroad/orfs:latest
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            harness/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('harness/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      # Megabytes of someone else's files, keyed by the script that names them.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            synth/lib
+            synth/pdk
+          key: platform-nangate45-${{ hashFiles('synth/fetch-platform.sh') }}
+
+      - name: fetch the platform
+        run: ./synth/fetch-platform.sh nangate45
+
+      - name: place
+        env:
+          COLD_OPENROAD: synth/openroad-docker.sh
+        run: ./cold place -V base
+
+      - name: upload the layout
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: layout
+          path: |
+            build/place/**/place.json
+            build/place/**/place.tcl
+            build/place/**/cold.sdc
+            build/place/**/openroad.log
+          if-no-files-found: ignore
+          retention-days: 7
+
   rtl:
     name: rtl (doctor, tests, bench, synth)
     if: >-
