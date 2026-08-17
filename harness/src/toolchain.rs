@@ -30,6 +30,7 @@ pub enum Tool {
     Ld,
     Verilator,
     Yosys,
+    OpenRoad,
     Cxx,
 }
 
@@ -40,6 +41,7 @@ impl fmt::Display for Tool {
             Tool::Ld => "ld (elf32lriscv)",
             Tool::Verilator => "verilator",
             Tool::Yosys => "yosys",
+            Tool::OpenRoad => "openroad",
             Tool::Cxx => "c++ (host)",
         })
     }
@@ -66,13 +68,50 @@ pub fn probe_all(tmp: &Path) -> Vec<Probe> {
     let _ = fs::create_dir(tmp);
     let cc = cc(tmp);
     let ld = ld(cc.found.as_deref(), tmp);
+    let mut probes = vec![cc, ld, verilator()];
+    probes.extend(silicon());
+    probes.push(by_version(
+        Tool::Cxx,
+        "CXX",
+        "c++",
+        "--version",
+        "verilator needs one to build the simulator",
+        true,
+    ));
+    probes
+}
+
+/// The two tools that turn RTL into a layout, probed on their own because
+/// neither `cold synth` nor `cold place` has anything to do with the compiler
+/// or the simulator, and a machine that only ever synthesises should not be
+/// made to have one.
+pub fn silicon() -> Vec<Probe> {
     vec![
-        cc,
-        ld,
-        verilator(),
-        by_version(Tool::Yosys, "COLD_YOSYS", "yosys", "only `cold synth` needs it", false),
-        by_version(Tool::Cxx, "CXX", "c++", "verilator needs one to build the simulator", true),
+        by_version(
+            Tool::Yosys,
+            "COLD_YOSYS",
+            "yosys",
+            "--version",
+            "`cold synth` and `cold place` need it",
+            false,
+        ),
+        // OpenROAD answers `-version`, one dash, and prints its usage for
+        // anything else. There is no package for it on most distributions,
+        // hence the script.
+        by_version(
+            Tool::OpenRoad,
+            "COLD_OPENROAD",
+            "openroad",
+            "-version",
+            "only `cold place` needs it; COLD_OPENROAD=synth/openroad-docker.sh runs it in docker",
+            false,
+        ),
     ]
+}
+
+/// The tool found by a [`silicon`] probe, if it was.
+pub fn found(probes: &[Probe], tool: Tool) -> Option<String> {
+    probes.iter().find(|p| p.tool == tool).and_then(|p| p.found.clone())
 }
 
 /// Candidate names, newest first. An explicit COLD_CC/COLD_LD wins outright:
@@ -148,10 +187,17 @@ fn probe(tool: Tool, found: Option<String>, note: String, required: bool) -> Pro
     Probe { tool, found, version, note, required }
 }
 
-/// A tool that only has to exist, identified by answering `--version`.
-fn by_version(tool: Tool, var: &str, default: &str, advice: &str, required: bool) -> Probe {
+/// A tool that only has to exist, identified by answering for its version.
+fn by_version(
+    tool: Tool,
+    var: &str,
+    default: &str,
+    flag: &str,
+    advice: &str,
+    required: bool,
+) -> Probe {
     let cmd = env_override(var).unwrap_or_else(|| default.into());
-    let version = version_of(&cmd, "--version");
+    let version = version_of(&cmd, flag);
     Probe {
         tool,
         note: if version.is_none() { advice.into() } else { String::new() },

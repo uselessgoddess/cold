@@ -70,6 +70,22 @@ impl Harness {
         Ok(Toolchain::detect(&self.root.join("build/doctor"))?)
     }
 
+    /// yosys alone, for the commands that only need it.
+    pub fn yosys(&self) -> Result<String> {
+        toolchain::found(&toolchain::silicon(), toolchain::Tool::Yosys)
+            .context("yosys is not installed; `cold synth` needs it")
+    }
+
+    /// The same for OpenROAD, whose absence is likelier and whose remedy is
+    /// less obvious, so the message carries the remedy.
+    pub fn openroad(&self) -> Result<String> {
+        toolchain::found(&toolchain::silicon(), toolchain::Tool::OpenRoad).context(
+            "openroad is not installed; `cold place` needs it.\n\
+             it has no package on most distributions -- run it out of the image instead:\n\
+             \n    COLD_OPENROAD=synth/openroad-docker.sh cold place\n",
+        )
+    }
+
     pub fn simulators<'a>(&self, tc: &'a Toolchain, trace: bool) -> SimBuilder<'a> {
         SimBuilder { tc, root: self.root.clone(), trace, verbose: self.options.verbose }
     }
@@ -145,8 +161,8 @@ impl Harness {
         Ok(ok)
     }
 
-    pub fn synth_all(&self, tc: &Toolchain, designs: &[Design]) -> Result<Synths> {
-        let Some(yosys) = &tc.yosys else {
+    pub fn synth_all(&self, yosys: Option<&str>, designs: &[Design]) -> Result<Synths> {
+        let Some(yosys) = yosys else {
             eprintln!("cold: yosys not found, so area, frequency and energy are omitted");
             return Ok(Synths::new());
         };
@@ -395,8 +411,11 @@ impl Harness {
     pub fn bench(&self, wanted: &[String]) -> Result<bool> {
         let tc = self.toolchain()?;
         let designs = self.designs()?;
-        let synths =
-            if self.options.no_synth { Synths::new() } else { self.synth_all(&tc, &designs)? };
+        let synths = if self.options.no_synth {
+            Synths::new()
+        } else {
+            self.synth_all(tc.yosys.as_deref(), &designs)?
+        };
         self.for_each_design(&tc, &designs, Suite::Bench, wanted, |design, sim, built| {
             self.bench_one(design, sim, built, synths.get(&label(design)))
         })
@@ -495,12 +514,12 @@ impl Harness {
 
 impl Harness {
     pub fn synth(&self) -> Result<bool> {
-        let tc = self.toolchain()?;
-        if tc.yosys.is_none() {
-            bail!("yosys is not installed; `cold synth` needs it");
-        }
+        // Only yosys, deliberately: mapping RTL to gates has nothing to do with
+        // the compiler or the simulator, and asking for those here would refuse
+        // a machine that is perfectly able to answer the question.
+        let yosys = self.yosys()?;
         let designs = self.designs()?;
-        let results = self.synth_all(&tc, &designs)?;
+        let results = self.synth_all(Some(&yosys), &designs)?;
 
         // The square micron column only exists when someone put a library in
         // synth/lib, so the table grows a column rather than changing what an

@@ -78,8 +78,11 @@ impl Harness {
         }
 
         let tc = self.toolchain()?;
-        let synths =
-            if self.options.no_synth { Synths::new() } else { self.synth_all(&tc, &designs)? };
+        let synths = if self.options.no_synth {
+            Synths::new()
+        } else {
+            self.synth_all(tc.yosys.as_deref(), &designs)?
+        };
         let sims = self.simulators(&tc, false);
 
         let mut runs = Vec::new();

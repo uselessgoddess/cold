@@ -1,0 +1,70 @@
+# synth/platforms.toml -- what a process is called, in the words OpenROAD needs.
+#
+# `cold synth` needs one file, the liberty, and it prices cells with it. Placing
+# and routing needs geometry as well -- how tall a row is, which layers a pin may
+# sit on, which cell ties a net high -- and none of the entries below is a
+# choice: every one of them is a name the process itself fixes. The design's own
+# knobs (utilization, density, target clock) are in cores.toml, where the rest of
+# the design's knobs already are.
+#
+# synth/fetch-platform.sh puts the liberty in synth/lib, where `cold synth`
+# already looks, and everything else under synth/pdk/<name>/. A platform whose
+# files are not there is simply not offered; `cold doctor` says which ones are.
+
+[nangate45]
+desc         = "Nangate 45nm open cell library (FreePDK45)"
+liberty      = "NangateOpenCellLibrary_typical.lib"
+tech_lef     = "NangateOpenCellLibrary.tech.lef"
+cell_lef     = "NangateOpenCellLibrary.macro.mod.lef"
+tracks       = "make_tracks.tcl"
+rc           = "setRC.tcl"
+site         = "FreePDK45_38x28_10R_NP_162NW_34O"
+driving_cell = "BUF_X1/Z"
+# What global placement aims for. A process knob rather than a design one: it
+# is the density at which this library's cells still route.
+place_density = 0.30
+tie_high     = "LOGIC1_X1/Z"
+tie_low      = "LOGIC0_X1/Z"
+tap_cell     = "TAPCELL_X1"
+tap_distance = 120.0
+clock_buffers = ["BUF_X4"]
+fill_cells   = ["FILLCELL_X32", "FILLCELL_X16", "FILLCELL_X8", "FILLCELL_X4", "FILLCELL_X2", "FILLCELL_X1"]
+# Cells the optimiser is not allowed to reach for. Fillers and taps are placed
+# on purpose rather than chosen, and the two four-input AOI/OAI gates congest.
+dont_use     = ["TAPCELL_X1", "FILLCELL_X1", "AOI211_X1", "OAI211_X1"]
+
+  [nangate45.pin_layers]
+  horizontal = "metal5"
+  vertical   = "metal6"
+
+  [nangate45.route_layers]
+  min   = "metal2"
+  max   = "metal10"
+  clock = "metal4"
+
+[sky130hd]
+desc         = "SkyWater 130nm high density -- the one that reaches real silicon"
+liberty      = "sky130_fd_sc_hd__tt_025C_1v80.lib"
+tech_lef     = "sky130_fd_sc_hd.tlef"
+cell_lef     = "sky130_fd_sc_hd_merged.lef"
+tracks       = "make_tracks.tcl"
+rc           = "setRC.tcl"
+site         = "unithd"
+driving_cell = "sky130_fd_sc_hd__buf_1/X"
+place_density = 0.60
+tie_high     = "sky130_fd_sc_hd__conb_1/HI"
+tie_low      = "sky130_fd_sc_hd__conb_1/LO"
+tap_cell     = "sky130_fd_sc_hd__tapvpwrvgnd_1"
+tap_distance = 14.0
+clock_buffers = ["sky130_fd_sc_hd__clkbuf_4", "sky130_fd_sc_hd__clkbuf_8"]
+fill_cells   = ["sky130_fd_sc_hd__fill_8", "sky130_fd_sc_hd__fill_4", "sky130_fd_sc_hd__fill_2", "sky130_fd_sc_hd__fill_1"]
+dont_use     = ["sky130_fd_sc_hd__probe_p_8", "sky130_fd_sc_hd__probec_p_8", "sky130_fd_sc_hd__lpflow_*"]
+
+  [sky130hd.pin_layers]
+  horizontal = "met3"
+  vertical   = "met2"
+
+  [sky130hd.route_layers]
+  min   = "met1"
+  max   = "met5"
+  clock = "met3"
