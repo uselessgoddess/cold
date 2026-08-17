@@ -23,7 +23,11 @@ pub struct Options {
     pub core: Option<String>,
 
     /// which variant, repeatable or comma separated, or `all` (default: the one marked default)
-    #[arg(short, long, global = true, value_delimiter = ',', value_name = "VARIANT")]
+    // `-V`, not `-v`: the letter clap derives from the name collides with
+    // `--verbose`, and a release build resolves that collision by silently
+    // dropping one of them -- so `cold test -V all` failed as an unexpected
+    // argument, in CI and everywhere else that documents this flag.
+    #[arg(short = 'V', long, global = true, value_delimiter = ',', value_name = "VARIANT")]
     pub variants: Vec<String>,
 
     /// how many simulators or syntheses at once
@@ -138,4 +142,26 @@ pub enum Command {
     },
     /// remove build/
     Clean,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    /// clap's own audit of the definition. A collision between two short names
+    /// is a panic in a debug build and a silently missing flag in a release
+    /// one, which is the shape the `-V` bug had: only CI ever saw it.
+    #[test]
+    fn the_options_do_not_collide() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn variants_are_capital_v_and_verbose_is_small() {
+        let cli = Cli::parse_from(["cold", "synth", "-V", "base,slowmd", "-v"]);
+        assert_eq!(cli.options.variants, ["base", "slowmd"]);
+        assert!(cli.options.verbose);
+    }
 }
