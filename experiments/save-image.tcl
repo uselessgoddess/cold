@@ -4,8 +4,9 @@
 #
 #   docker run --rm -v $PWD:$PWD -w $PWD -e QT_QPA_PLATFORM=offscreen \\
 #     openroad/orfs openroad -exit experiments/save-image.tcl
-read_db /tmp/gh-issue-solver-1786992603394/build/place/frost/base/place.odb
-set shots /tmp/gh-issue-solver-1786992603394/docs/screenshots
+set root [pwd]
+read_db $root/build/place/frost/base/place.odb
+set shots $root/docs/screenshots
 set block [ord::get_db_block]
 set dbu [expr {double([$block getDefUnits])}]
 set die [$block getDieArea]

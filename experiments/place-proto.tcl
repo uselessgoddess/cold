@@ -1,6 +1,6 @@
 # Prototype of the flow cold place generates, written by hand to find out what
 # OpenROAD actually answers before any of it is generated from Rust.
-set root /tmp/gh-issue-solver-1786992603394
+set root [pwd]
 set pdk $root/synth/pdk/nangate45
 set out $root/build/place/frost/base
 file mkdir $out
