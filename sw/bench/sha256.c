@@ -1,10 +1,3 @@
-// sha256 -- rotates, shifts and a 64-round body with eight live variables.
-//
-// The compression function has more independent work in flight than the CRC
-// does and needs most of the register file to hold it, so this is where a
-// variant that widens issue or improves forwarding should show up. It is also
-// real SHA-256, checked against the published digest of "abc" before the
-// benchmark reports anything.
 #include "bench.h"
 
 #define BYTES 4096
@@ -67,8 +60,6 @@ static void sha256_block(uint32_t h[8], const uint8_t *p) {
   h[7] += hh;
 }
 
-// The message is padded in a scratch buffer rather than in place, because the
-// benchmark hashes the same bytes several times over.
 static void sha256(const uint8_t *msg, uint32_t n, uint32_t out[8]) {
   static uint8_t tail[128];
   uint32_t       h[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -96,8 +87,6 @@ static void sha256(const uint8_t *msg, uint32_t n, uint32_t out[8]) {
 int main(void) {
   bench_fill(data, BYTES, 0x9e3779b9u);
 
-  // real SHA-256, or this benchmark is just a shuffle of bits that happens to
-  // be reproducible
   uint32_t abc[8];
   sha256((const uint8_t *)"abc", 3, abc);
   COLD_CHECK(abc[0] == 0xba7816bfu && abc[7] == 0xf20015adu);
@@ -106,8 +95,6 @@ int main(void) {
   uint32_t sum = 0;
   cold_roi_begin();
   sha256(data, BYTES, digest);
-  // chain a second hash over the first digest, so the second block's input
-  // depends on the first one's output and nothing can be hoisted
   for (int i = 0; i < 8; i++) data[i] ^= (uint8_t)digest[i];
   sha256(data, BYTES, digest);
   cold_roi_end();

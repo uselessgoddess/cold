@@ -1,6 +1,3 @@
-// mmio.h -- the simulator's device map, shared by C and assembly.
-//
-// Keep this in step with sim/memory.h.
 #ifndef COLD_MMIO_H
 #define COLD_MMIO_H
 

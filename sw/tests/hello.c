@@ -1,4 +1,3 @@
-// hello.c -- the smoke test: C, the runtime, the console and a clean exit.
 #include "cold.h"
 
 static char buf[64];
@@ -21,7 +20,6 @@ int main(void) {
   for (int32_t i = 1; i <= 100; i++) sum += i;
   COLD_CHECK_EQ(sum, 5050);
 
-  // the two counters have to move, and cycles cannot run behind instructions
   uint32_t c0 = cold_cycles(), i0 = cold_instret();
   for (volatile int i = 0; i < 20; i++) {
   }

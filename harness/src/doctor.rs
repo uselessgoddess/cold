@@ -21,8 +21,6 @@ use crate::{Error, Result, fs, sw, synth, toolchain};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Ok,
-    /// Not here, and not needed: the harness works without it and says so,
-    /// because what it measures differs when it is there.
     Absent,
     Broken,
 }
@@ -40,8 +38,6 @@ impl fmt::Display for State {
 pub struct Check {
     pub name: String,
     pub state: State,
-    /// What was found, when finding it is the question: a command, a file, a
-    /// count of tests. Empty for a check that is about agreement instead.
     pub found: String,
     pub detail: String,
 }
@@ -52,7 +48,6 @@ impl Check {
     }
 }
 
-/// Everything `cold doctor` has to say, in the two groups it says it in.
 pub struct Doctor {
     pub tools: Vec<Check>,
     pub repository: Vec<Check>,
@@ -65,7 +60,7 @@ impl Doctor {
 }
 
 pub fn examine(root: &Path, cfg: &Config) -> Doctor {
-    let mut tools: Vec<Check> =
+    let mut tools: Vec<_> =
         toolchain::probe_all(&root.join("build/doctor")).iter().map(tool).collect();
     tools.extend(fetched(root));
 
@@ -81,8 +76,6 @@ fn tool(probe: &Probe) -> Check {
         (false, true) => State::Broken,
         (false, false) => State::Absent,
     };
-    // The version when it answered, the advice when there is any, and both when
-    // a tool answered `--version` and still failed its probe.
     let detail = [probe.version.as_str(), probe.note.as_str()];
     Check {
         name: probe.tool.to_string(),

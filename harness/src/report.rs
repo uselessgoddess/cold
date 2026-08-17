@@ -64,13 +64,11 @@ pub fn estimate(c: &Counters, synth: Option<&SynthResult>, energy: &Energy) -> E
 pub struct Table {
     headers: Vec<String>,
     rows: Vec<Row>,
-    /// Right-align everything but the first column, which is a name.
     left: Vec<bool>,
 }
 
 enum Row {
     Cells(Vec<String>),
-    /// A horizontal line, for the totals under a suite.
     Rule,
 }
 
@@ -144,10 +142,6 @@ fn pad(s: &str, width: usize, left: bool) -> String {
     if left { format!("{s}{pad}") } else { format!("{pad}{s}") }
 }
 
-// ---------------------------------------------------------------------------
-// Formatting helpers, so every table renders a number the same way.
-// ---------------------------------------------------------------------------
-
 pub fn num(v: u64) -> String {
     let s = v.to_string();
     let mut out = String::new();
@@ -160,8 +154,6 @@ pub fn num(v: u64) -> String {
     out
 }
 
-/// A ratio against a baseline, written the way a person reads it: 1.24x faster
-/// is "1.24x", 20% slower is "0.80x", and identical is a quiet "=".
 pub fn ratio(value: f64, base: f64) -> String {
     if base == 0.0 || value == 0.0 {
         return "-".into();
@@ -195,15 +187,6 @@ pub fn si_energy(nj: f64) -> String {
 pub const MODEL_FOOTNOTE: &str = "counted: cycles, instret, ipc.  synthesised: area, depth.  \
      modelled: mhz, time, energy (see cores.toml).";
 
-// ---------------------------------------------------------------------------
-// Tests
-//
-// The models are three lines of arithmetic, and three lines of arithmetic are
-// exactly the kind of thing that silently changes meaning when someone edits
-// the units. These pin the numbers down: an energy figure computed by hand from
-// the coefficients in cores.toml, a frequency that turns cycles into
-// nanoseconds, and a ratio that reads the direction a person expects.
-// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

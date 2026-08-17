@@ -10,8 +10,6 @@ name = "cold"
 path = "src/main.rs"
 
 [dependencies]
-# The library refuses with a typed error; only the command line flattens those
-# into a message, which is what anyhow is for and the only thing it is used for.
 thiserror = "2"
 anyhow = "1"
 

@@ -1,9 +1,3 @@
-// sieve -- Eratosthenes to 16384 over a byte array.
-//
-// This one is almost entirely stores, and the inner loop strides by the prime,
-// so consecutive stores land further and further apart. It is the benchmark
-// that responds to the data memory latency knob (`cold bench --dmem-latency`)
-// while barely noticing what happened to the ALU.
 #include "bench.h"
 
 #define LIMIT 16384
@@ -27,7 +21,6 @@ int main(void) {
   }
   cold_roi_end();
 
-  // pi(16384) = 1900, another number that is true independently of this code
   COLD_CHECK(primes == 1900u);
 
   return bench_result("sieve", sum, 0xB70A93EBu);

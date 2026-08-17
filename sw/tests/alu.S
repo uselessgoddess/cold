@@ -1,10 +1,9 @@
-// alu.S -- every RV32I arithmetic and logic instruction, edges included.
 #include "check.h"
 
     .text
     .globl main
 main:
-    // ---- add / addi, including wraparound
+    // ---- add / addi
     TEST(1)
     li      t0, 0x7fffffff
     li      t1, 1
@@ -16,7 +15,7 @@ main:
     addi    t2, t0, -1
     CHECK_EQ(t2, -2)
 
-    TEST(3)                     // the immediate is sign-extended
+    TEST(3)
     li      t0, 0
     addi    t2, t0, -2048
     CHECK_EQ(t2, -2048)
@@ -64,7 +63,7 @@ main:
     xori    t2, t0, -1          // the canonical "not"
     CHECK_EQ(t2, 0xedcba987)
 
-    // ---- shifts, including the zero and 31 cases
+    // ---- shifts
     TEST(12)
     li      t0, 0x80000001
     srl     t2, t0, zero

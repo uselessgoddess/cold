@@ -108,7 +108,7 @@ The point of the harness is that the interesting experiments are cheap to try:
 - **Add a parameter** to `cold_top`, three lines to `cores.toml`, and you have
   a variant that `compare` will put in the table.
 - **Add a core.** A directory of SystemVerilog presenting `module cold_top`
-  with the port list in `rtl/core/frost/frost_top.sv` is a core; nothing in the
+  with the port list in `rtl/core/frost/top.sv` is a core; nothing in the
   harness knows anything else about `frost`. See
   [docs/adding-a-core.md](docs/adding-a-core.md).
 - **Add a probe counter** when your idea has a number worth watching -- one

@@ -4,6 +4,7 @@
 //! build/sim/. Verilating frost takes a couple of seconds, so a sweep over ten
 //! variants pays that once and then runs at a few megahertz.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -175,10 +176,6 @@ pub fn run(
     })
 }
 
-// ---------------------------------------------------------------------------
-// The JSON the testbench writes.
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct Report {
     pub core: String,
@@ -207,7 +204,7 @@ pub struct Counters {
     #[serde(default)]
     pub host_khz: f64,
     #[serde(default)]
-    pub events: std::collections::BTreeMap<String, u64>,
+    pub events: BTreeMap<String, u64>,
 }
 
 impl Counters {

@@ -1,8 +1,3 @@
-// hazard.S -- the dependency distances a pipeline has to get right.
-//
-// These sequences pass on a core with full forwarding and on one that stalls
-// instead; what they catch is a core that does neither, or that forwards from
-// the wrong stage.
 #include "check.h"
 
     .text
@@ -41,7 +36,7 @@ main:
     add     t2, t0, t1
     CHECK_EQ(t2, 7)
 
-    // ---- the classic load-use: the value is not ready for one more cycle
+    // ---- the classic load-use
     TEST(5)
     li      t0, 0x1234
     sw      t0, 0(s0)
@@ -49,7 +44,7 @@ main:
     addi    t2, t1, 1
     CHECK_EQ(t2, 0x1235)
 
-    // ---- load feeding a store address and a store value
+    // ---- load feeding store addr and store value
     TEST(6)
     la      t0, .Lscratch
     sw      t0, 4(s0)
@@ -59,7 +54,7 @@ main:
     lw      t3, 8(s0)
     CHECK_EQ(t3, 0xabcd)
 
-    // ---- load feeding a branch condition
+    // ---- load feeding branch condition
     TEST(7)
     li      t0, 7
     sw      t0, 12(s0)
@@ -70,7 +65,7 @@ main:
 1:  FAIL
 2:
 
-    // ---- load feeding a jump register
+    // ---- load feeding jump reg
     TEST(8)
     la      t0, 1f
     sw      t0, 16(s0)
@@ -79,28 +74,28 @@ main:
     FAIL
 1:
 
-    // ---- a write to x0 must not be forwarded as a value
+    // ---- write to x0 must not be forwarded
     TEST(9)
     li      t0, 5
     add     zero, t0, t0
     add     t1, zero, zero
     CHECK_EQ(t1, 0)
 
-    // ---- the same register written twice: the younger value wins
+    // ---- younger value wins
     TEST(10)
     li      t0, 1
     li      t0, 2
     addi    t1, t0, 0
     CHECK_EQ(t1, 2)
 
-    // ---- store then load the same word back to back
+    // ---- store <-> load
     TEST(11)
     li      t0, 0xdeadbeef
     sw      t0, 20(s0)
     lw      t1, 20(s0)
     CHECK_EQ(t1, 0xdeadbeef)
 
-    // ---- a taken branch right after the instruction that sets its operand
+    // ---- branch <- alu reg 
     TEST(12)
     li      t0, 0
     li      t1, 1

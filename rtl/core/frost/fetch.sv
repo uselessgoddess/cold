@@ -1,9 +1,3 @@
-// frost_fetch -- decoupled instruction fetch with a credit-based request queue.
-//
-// The unit keeps up to CREDITS requests in flight so that a memory with a
-// latency of CREDITS cycles still delivers one instruction per cycle. Taken
-// branches are predicted here, at push time, which costs a single bubble
-// instead of the three cycles a back-end redirect costs.
 `include "cold_defs.svh"
 
 module frost_fetch #(
@@ -41,16 +35,14 @@ module frost_fetch #(
 );
 
   localparam logic [3:0] LAST  = 4'(CREDITS - 1);
-  // exact index width for the two small arrays below (Verilator/Yosys both want
-  // the index to be as wide as the array, no wider)
   localparam int         PTR_W = (CREDITS <= 2) ? 1 : $clog2(CREDITS);
 
   // ------------------------------------------------------------------ state
-  logic [31:0] pc_q;        // next address to request
-  logic [3:0]  inflight_q;  // requests without a response yet
-  logic [3:0]  drop_q;      // leading responses that belong to a dead stream
+  logic [31:0] pc_q;
+  logic [3:0]  inflight_q;
+  logic [3:0]  drop_q;
 
-  // request-address queue (in order, one entry per outstanding request)
+  // request-address queue
   logic [31:0] rq_mem [0:CREDITS-1];
   logic [3:0]  rq_head_q, rq_tail_q;
 
@@ -109,7 +101,6 @@ module frost_fetch #(
 
   assign pd_taken = pd_is_jal || (pd_is_branch && pd_bp_taken);
 
-  // self redirect: the instruction being pushed is predicted taken
   logic self_redirect;
   assign self_redirect = rsp_push && pd_taken;
 

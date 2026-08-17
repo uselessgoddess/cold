@@ -1,6 +1,3 @@
-// Functions, not the table-and-macro implementation a real libc uses: the
-// benchmarks that call these call them a handful of times outside anything
-// timed, and a lookup table would be another 256 bytes of somebody's cache.
 #pragma once
 int tolower(int c);
 int toupper(int c);

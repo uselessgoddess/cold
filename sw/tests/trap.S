@@ -1,9 +1,3 @@
-// trap.S -- precise exceptions.
-//
-// The handler records mcause, mepc and mtval, steps mepc over the offending
-// instruction and returns, so every case below both traps and resumes. What
-// this really tests is that the trap is *precise*: mepc has to point at the
-// instruction that faulted, no earlier and no later.
 #include "check.h"
 
     .text
@@ -58,7 +52,7 @@ main:
     lw      t2, 0(t1)
     CHECK_EQ(s1, 4)
 
-    // ---- misaligned store
+    // ---- misalign store
     TEST(10)
     addi    t1, s4, 1
     sw      t2, 0(t1)
@@ -69,7 +63,7 @@ main:
     sh      t2, 0(t1)
     CHECK_EQ(s1, 6)
 
-    // ---- aligned accesses of every size must not trap
+    // ---- align access is not trap
     TEST(12)
     li      s1, 0
     lw      t2, 0(s4)
@@ -80,14 +74,14 @@ main:
     sb      t2, 3(s4)
     CHECK_EQ(s1, 0)
 
-    // ---- misaligned jump target
+    // ---- misalign jump target
     TEST(13)
     la      t0, .Lelsewhere
     addi    t0, t0, 2
     jalr    zero, 0(t0)
-    CHECK_EQ(s1, 0)             // cause 0 is "instruction address misaligned"
+    CHECK_EQ(s1, 0)             // "instruction address misaligned"
     TEST(14)
-    CHECK_TRUE(s5)              // ...and the handler really did run
+    CHECK_TRUE(s5)
 
     li      a0, 0
     mv      ra, s0
@@ -96,16 +90,15 @@ main:
 .Lelsewhere:
     FAIL
 
-// ---------------------------------------------------------------------------
-// s1 = mcause, s2 = mepc, s3 = mtval, s5 = number of traps taken
-// ---------------------------------------------------------------------------
+// s1 = mcause, s2 = mepc, s3 = mtval, s5 = number of traps
     .align  4
 .Lhandler:
     csrr    s1, mcause
     csrr    s2, mepc
     csrr    s3, mtval
     addi    s5, s5, 1
-    addi    s2, s2, 4           // every instruction here is four bytes wide
+    addi    s2, s2, 4           // every instruction 4 byte
+
     csrw    mepc, s2
     mret
 

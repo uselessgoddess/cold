@@ -1,9 +1,3 @@
-// muldiv.S -- the M extension, including the two results the spec pins down
-// that hardware likes to get wrong: divide by zero and the signed overflow.
-//
-// The back-to-back sequences matter as much as the values: a multi-cycle unit
-// that fails to clear its done flag will hand the second instruction the first
-// one's result.
 #include "check.h"
 
     .text
@@ -59,7 +53,7 @@ main:
     mulhu   t2, t0, t1
     CHECK_EQ(t2, 0x40000000)
 
-    // ---- back to back, different operands each time
+    // ---- back to back
     TEST(10)
     li      t0, 3
     li      t1, 5
@@ -76,7 +70,7 @@ main:
     TEST(12)
     CHECK_EQ(t4, 221)
 
-    // ---- signed division rounds towards zero
+    // ---- signed division
     TEST(13)
     li      t0, 20
     li      t1, 6
@@ -122,7 +116,7 @@ main:
     remu    t2, t0, t1
     CHECK_EQ(t2, 1)
 
-    // ---- divide by zero: the spec says all ones and the dividend
+    // ---- divide by zero: all-ones and the dividend
     TEST(23)
     li      t0, 1234
     li      t1, 0
@@ -138,7 +132,7 @@ main:
     remu    t2, t0, t1
     CHECK_EQ(t2, 1234)
 
-    // ---- the one signed overflow
+    // ---- one signed overflow
     TEST(27)
     li      t0, 0x80000000
     li      t1, -1
@@ -148,7 +142,7 @@ main:
     rem     t2, t0, t1
     CHECK_EQ(t2, 0)
 
-    // ---- back-to-back divides with different operands
+    // ---- back-to-back divides 
     TEST(29)
     li      t0, 100
     li      t1, 7
@@ -165,7 +159,7 @@ main:
     TEST(31)
     CHECK_EQ(t4, 1)
 
-    // ---- a divide immediately after a multiply
+    // ---- mul -> div
     TEST(32)
     li      t0, 12
     li      t1, 12
@@ -174,7 +168,7 @@ main:
     div     t3, t2, t1
     CHECK_EQ(t3, 28)
 
-    // ---- a multiply whose result is consumed straight away
+    // ---- mul -> addi 
     TEST(33)
     li      t0, 9
     li      t1, 9
@@ -182,7 +176,7 @@ main:
     addi    t2, t2, 1
     CHECK_EQ(t2, 82)
 
-    // ---- a divide feeding a branch
+    // ---- div branch
     TEST(34)
     li      t0, 45
     li      t1, 9

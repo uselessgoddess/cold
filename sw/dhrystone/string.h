@@ -1,4 +1,3 @@
-// string.h -- Dhrystone's string functions, which libcold already defines.
 #pragma once
 
 #include <stddef.h>

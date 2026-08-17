@@ -1,4 +1,3 @@
-// frost_decode -- purely combinational RV32IM_Zicsr instruction decoder.
 `include "cold_defs.svh"
 
 module frost_decode #(

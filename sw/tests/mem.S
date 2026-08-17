@@ -1,4 +1,3 @@
-// mem.S -- byte, halfword and word accesses, sign extension and byte enables.
 #include "check.h"
 
     .text
@@ -13,7 +12,7 @@ main:
     lw      t1, 0(s0)
     CHECK_EQ(t1, 0x12345678)
 
-    // ---- the four bytes of a little-endian word
+    // ---- 4 bytes of LE word
     TEST(2)
     lbu     t1, 0(s0)
     CHECK_EQ(t1, 0x78)
@@ -54,7 +53,7 @@ main:
     lhu     t1, 6(s0)
     CHECK_EQ(t1, 0xff80)
 
-    // ---- a byte store only touches its own lane
+    // ---- byte store only touches its own lane
     TEST(13)
     li      t0, 0x00000000
     sw      t0, 8(s0)
@@ -71,7 +70,7 @@ main:
     lw      t1, 12(s0)
     CHECK_EQ(t1, 0xff00ffff)
 
-    // ---- a halfword store likewise
+    // ---- halfword store likewise
     TEST(15)
     li      t0, -1
     sw      t0, 16(s0)
@@ -85,7 +84,6 @@ main:
     lw      t1, 16(s0)
     CHECK_EQ(t1, 0x12341234)
 
-    // ---- negative and positive offsets off the same base
     TEST(17)
     addi    t2, s0, 32
     li      t0, 0x55aa55aa
@@ -93,7 +91,7 @@ main:
     lw      t1, 28(s0)
     CHECK_EQ(t1, 0x55aa55aa)
 
-    // ---- a run of stores followed by a run of loads, to fill the store path
+    // ---- many stores, many loads
     TEST(18)
     li      t0, 0
     li      t2, 0

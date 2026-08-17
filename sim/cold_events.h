@@ -1,7 +1,3 @@
-// cold_events.h -- the C++ side of the probe event table.
-//
-// This list MUST match rtl/cold_defs.svh; `cold doctor` parses both files and
-// refuses to run if they have drifted apart.
 #pragma once
 
 #include <cstdint>
@@ -11,7 +7,7 @@ namespace cold {
 struct EventInfo {
   const char *name;
   const char *help;
-  bool        is_cycle;  // true: "cycles lost to X", false: "times X happened"
+  bool is_cycle;
 };
 
 // clang-format off
@@ -39,4 +35,4 @@ static const EventInfo kEvents[] = {
 
 static constexpr int kEventCount = int(sizeof(kEvents) / sizeof(kEvents[0]));
 
-}  // namespace cold
+} // namespace cold

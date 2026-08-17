@@ -1,18 +1,7 @@
-// cold_defs.svh -- shared constants for every core in the harness.
-//
-// Deliberately written in the portable subset of SystemVerilog (no packages,
-// no enums, no structs in ports) so that the exact same sources are readable
-// by Verilator, Yosys, Icarus and any commercial tool without a shim.
-
 `ifndef COLD_DEFS_SVH
 `define COLD_DEFS_SVH
 
-// Not every core uses every constant; that is the point of a shared header.
-/* verilator lint_off UNUSEDPARAM */
-
-// ---------------------------------------------------------------------------
 // ALU operations
-// ---------------------------------------------------------------------------
 localparam logic [3:0] COLD_ALU_ADD  = 4'd0;
 localparam logic [3:0] COLD_ALU_SUB  = 4'd1;
 localparam logic [3:0] COLD_ALU_SLL  = 4'd2;
@@ -54,9 +43,7 @@ localparam logic [1:0] COLD_CSR_RW = 2'd1;
 localparam logic [1:0] COLD_CSR_RS = 2'd2;
 localparam logic [1:0] COLD_CSR_RC = 2'd3;
 
-// ---------------------------------------------------------------------------
 // Trap causes (mcause)
-// ---------------------------------------------------------------------------
 localparam logic [3:0] COLD_CAUSE_MISALIGNED_FETCH = 4'd0;
 localparam logic [3:0] COLD_CAUSE_ILLEGAL_INSN     = 4'd2;
 localparam logic [3:0] COLD_CAUSE_BREAKPOINT       = 4'd3;
@@ -64,17 +51,10 @@ localparam logic [3:0] COLD_CAUSE_MISALIGNED_LOAD  = 4'd4;
 localparam logic [3:0] COLD_CAUSE_MISALIGNED_STORE = 4'd6;
 localparam logic [3:0] COLD_CAUSE_ECALL_M          = 4'd11;
 
-// ---------------------------------------------------------------------------
 // Probe events.
-//
-// `probe_events` is a bit mask sampled by the testbench on *every* cycle; the
-// simulator simply adds every set bit into a 64-bit counter. Bits [4:0] are
-// therefore cycle counters ("how many cycles were lost to X"), the rest are
-// event counters ("how many times did X happen").
 //
 // NOTE: this list is mirrored in sim/cold_events.h -- keep the two in sync,
 // `cold doctor` checks it for you.
-// ---------------------------------------------------------------------------
 localparam int COLD_EV_STALL_FETCH  = 0;  // cycle: decode starved by the fetch unit
 localparam int COLD_EV_STALL_HAZARD = 1;  // cycle: decode blocked by a data hazard
 localparam int COLD_EV_STALL_MEM    = 2;  // cycle: memory stage waiting for the bus

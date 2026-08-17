@@ -1,4 +1,3 @@
-// libcold defines all of these; the benchmarks only need to be told they exist.
 #pragma once
 #include <stddef.h>
 void  *memcpy(void *dst, const void *src, size_t n);

@@ -222,13 +222,8 @@ impl Config {
     }
 }
 
-/// A core and one of its variants: the unit everything downstream builds,
-/// runs, synthesises and reports on.
 pub type Design<'a> = (&'a Core, &'a Variant);
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,13 +1,10 @@
 // frost_muldiv -- RV32M multiply/divide unit with two area/latency knobs.
 //
-//   MUL_BITS : multiplier bits retired per cycle. 32 = one big combinational
-//              multiplier (1 cycle, large, slow path), 8/4/2/1 = iterative
-//              (32/MUL_BITS cycles, small).
+//   MUL_BITS : 32 = one big combinational multiplier (1 cycle, large, slow path), 
+//              8/4/2/1 = iterative (32/MUL_BITS cycles, small).
 //   DIV_BITS : quotient bits retired per cycle (restoring division).
 //              1 = 32 cycles and tiny, 4 = 8 cycles and fat.
 //
-// This is the cheapest interesting experiment in the whole core: the two
-// parameters trade cycles for area/frequency and every metric moves.
 `include "cold_defs.svh"
 
 module frost_muldiv #(
@@ -17,7 +14,7 @@ module frost_muldiv #(
     input  logic        clk,
     input  logic        rst_n,
 
-    input  logic        start,   // level: op sits in EX and has not been consumed
+    input  logic        start,   // level: op sits in EX 
     input  logic        flush,   // squash whatever is in flight
     input  logic [2:0]  op,      // COLD_MD_*
     input  logic [31:0] a,

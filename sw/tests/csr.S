@@ -1,8 +1,3 @@
-// csr.S -- the Zicsr instructions and the machine CSRs the harness relies on.
-//
-// The counters matter more than they look: `cold bench` compares what the core
-// reports about itself against what the simulator counted, and a core whose
-// cycle or instret CSR lies will be caught here first.
 #include "check.h"
 
     .text
@@ -12,7 +7,7 @@ main:
     la      t0, .Lhandler
     csrw    mtvec, t0
 
-    // ---- csrrw returns the old value and installs the new one
+    // ---- csrrw 
     TEST(1)
     li      t0, 0x11112222
     csrw    mscratch, t0
@@ -23,7 +18,7 @@ main:
     csrr    t2, mscratch
     CHECK_EQ(t2, 0x33334444)
 
-    // ---- csrrs sets bits, csrrc clears them
+    // ---- csrrs set, csrrc clear
     TEST(3)
     li      t0, 0x0000ffff
     csrw    mscratch, t0
@@ -41,7 +36,7 @@ main:
     csrr    t2, mscratch
     CHECK_EQ(t2, 0x0f0fff00)
 
-    // ---- the immediate forms use a five-bit zero-extended immediate
+    // ---- imm forms forms
     TEST(7)
     csrwi   mscratch, 31
     csrr    t2, mscratch
@@ -55,23 +50,23 @@ main:
     csrr    t2, mscratch
     CHECK_EQ(t2, 15)
 
-    // ---- reading with rd = x0 still writes
+    // ---- reading with rd = x0
     TEST(10)
     li      t0, 0x5a5a5a5a
     csrrw   zero, mscratch, t0
     csrr    t2, mscratch
     CHECK_EQ(t2, 0x5a5a5a5a)
 
-    // ---- misa says RV32IM
+    // ---- misa RV32IM
     TEST(11)
     csrr    t0, misa
     srli    t1, t0, 30
     CHECK_EQ(t1, 1)             // MXL = 1, i.e. 32 bit
     TEST(12)
-    andi    t1, t0, 0x100       // bit 8: the I extension
+    andi    t1, t0, 0x100       // bit 8: "I" extension
     CHECK_TRUE(t1)
 
-    // ---- the cycle counter runs, and it runs at least as fast as instret
+    // ---- cycle counter
     TEST(13)
     csrr    t0, cycle
     csrr    t1, cycle
@@ -91,25 +86,25 @@ main:
     sltu    t2, s4, s3          // instret < cycles: a stall happened somewhere
     CHECK_TRUE(t2)
 
-    TEST(15)                    // the loop retired at least its own instructions
+    TEST(15)
     li      t0, 100
     sltu    t2, t0, s4
     CHECK_TRUE(t2)
 
-    // ---- writing a read-only counter is an illegal instruction
+    // ---- write ro counter is illegal
     TEST(16)
     li      s5, 0
     li      t0, 1
     csrrw   zero, cycle, t0
     CHECK_EQ(s5, 2)
 
-    // ---- ...but reading one, even with csrrs, is fine
+    // ---- read is legal
     TEST(17)
     li      s5, 0
     csrrs   t0, cycle, zero
     CHECK_EQ(s5, 0)
 
-    // ---- mepc and mcause are writable
+    // ---- mepc and mcause: W
     TEST(18)
     li      t0, 0x80001234
     csrw    mepc, t0
@@ -125,7 +120,7 @@ main:
     mv      ra, s0
     ret
 
-// s5 = mcause of the last trap
+// s5 = mcause
     .align  4
 .Lhandler:
     csrr    s5, mcause

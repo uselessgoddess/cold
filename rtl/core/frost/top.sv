@@ -5,12 +5,7 @@
 // synthesis flow and `cold compare` core-agnostic. A variant of a core is
 // nothing but a set of parameter overrides (see cores.toml); the harness passes
 // them to Verilator and Yosys as -G/chparam, so no file is ever generated.
-//
-// The wrapper is also the natural place to grow: put a cache, a bus arbiter or
-// a hundred and twenty-eight cores in here and the harness will not notice.
 
-// The contract is worth one lint waiver: the file is named after the core so
-// that two cores can live in one repository, the module after the harness.
 /* verilator lint_off DECLFILENAME */
 module cold_top #(
     parameter logic [31:0] BOOT_ADDR     = 32'h8000_0000,

@@ -1,10 +1,3 @@
-// qsort -- recursive quicksort over 2048 random words.
-//
-// The branch inside the partition loop is genuinely unpredictable: it follows
-// the data, not the loop counter. That makes this the benchmark where a branch
-// predictor earns its area, and the one where a bigger BHT stops helping.
-// The recursion also keeps the stack busy, so stores and loads are not all
-// striding neatly through an array.
 #include "bench.h"
 
 #define N 2048
@@ -17,8 +10,6 @@ static void swap(uint32_t *x, uint32_t *y) {
   *y = t;
 }
 
-// Insertion sort below this size: quicksort's constant factor loses to it, and
-// every real implementation does the same.
 static void insertion(uint32_t *p, int32_t lo, int32_t hi) {
   for (int32_t i = lo + 1; i <= hi; i++) {
     uint32_t key = p[i];
@@ -37,8 +28,6 @@ static void quicksort(uint32_t *p, int32_t lo, int32_t hi) {
       insertion(p, lo, hi);
       return;
     }
-    // median of three, so an adversarial input cannot turn this into a
-    // quadratic benchmark that measures nothing but patience
     int32_t mid = lo + (hi - lo) / 2;
     if (p[mid] < p[lo]) swap(&p[mid], &p[lo]);
     if (p[hi] < p[lo]) swap(&p[hi], &p[lo]);
@@ -55,8 +44,7 @@ static void quicksort(uint32_t *p, int32_t lo, int32_t hi) {
         j--;
       }
     }
-    // recurse into the smaller half and loop on the larger one, which bounds
-    // the stack at log2(N) frames
+    
     if (j - lo < hi - i) {
       quicksort(p, lo, j);
       lo = i;

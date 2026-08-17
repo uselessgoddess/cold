@@ -24,7 +24,7 @@ that is how `nomuldiv` gets a software multiply.
 Then:
 
 ```sh
-./cold test -V bht1k          # still obeys the ISA?
+./cold test -v bht1k          # still obeys the ISA?
 ./cold compare base bht1k     # was it worth it?
 ```
 
@@ -57,7 +57,7 @@ newer than a simulator re-verilates it.
 ## Adding a core
 
 A core is a directory of SystemVerilog presenting `module cold_top` with the
-port list in [`rtl/core/frost/frost_top.sv`](../rtl/core/frost/frost_top.sv).
+port list in [`rtl/core/frost/top.sv`](../rtl/core/frost/top.sv).
 Nothing in the harness knows anything else about `frost` -- not its pipeline
 depth, not its module names, not its ISA beyond what `cores.toml` says.
 
@@ -78,7 +78,7 @@ depth, not its module names, not its ISA beyond what `cores.toml` says.
    );
    ```
 
-   Copy the port list verbatim from `frost_top.sv`; the testbench binds by
+   Copy the port list verbatim from `top.sv`; the testbench binds by
    name. Drive `probe_events` with the bits in `rtl/cold_defs.svh` that apply
    to you, and leave the rest at zero -- an event a design cannot have simply
    reads as zero, and `--events` hides columns that never fire.

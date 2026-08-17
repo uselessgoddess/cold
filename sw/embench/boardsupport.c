@@ -1,27 +1,10 @@
-// boardsupport.c -- what Embench calls "the board": a pair of brackets around
-// the timed region, plus the handful of library functions its benchmarks call
-// that libcold does not already have.
-//
-// Embench's own board files start and stop a timer, because on real hardware
-// somebody has to. Here the simulator counts the cycles, so the triggers only
-// have to say where the region of interest begins and ends -- which is the
-// same measurement without the calibration, the warm-up or the stopwatch.
 #include "cold.h"
 #include "support.h"
 
-void initialise_board(void) {
-  // Nothing to initialise: the linker script placed the stack and the heap,
-  // crt0 zeroed .bss, and there are no caches to warm.
-}
+void initialise_board(void) {}
 
 void start_trigger(void) { cold_roi_begin(); }
 void stop_trigger(void) { cold_roi_end(); }
-
-// ---------------------------------------------------------------------------
-// The library Embench expects to find. libcold has the memory and string
-// functions already; these are the rest, and they are here rather than in
-// libcold because nothing else in this repository has ever wanted them.
-// ---------------------------------------------------------------------------
 
 int printf(const char *fmt, ...) {
   va_list ap;
@@ -42,9 +25,6 @@ int putchar(int c) {
   return c;
 }
 
-// Reached only from a benchmark that has decided its own data is wrong. Exit
-// code 70 is the one libcold's trap handler uses for "the program gave up",
-// and `cold bench` reports any non-zero code as a failure.
 void abort(void) { cold_exit(70); }
 
 char *strchr(const char *s, int c) {

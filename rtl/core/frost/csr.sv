@@ -1,5 +1,3 @@
-// frost_csr -- machine-mode CSR file: enough of Zicsr for traps, for
-// riscv-tests and for self-profiling software (rdcycle / rdinstret).
 `include "cold_defs.svh"
 
 module frost_csr (
@@ -112,8 +110,7 @@ module frost_csr (
         endcase
       end
 
-      // traps win over a CSR write in the same cycle: CSR instructions are
-      // serialising, so the two can never actually collide.
+      // CSR instructions are serialising, so the two can never actually collide.
       if (trap_valid) begin
         mepc_q         <= trap_pc;
         mcause_q       <= trap_cause;

@@ -1,10 +1,3 @@
-//! The commands, and the machinery they share.
-//!
-//! Everything here works on a *design*, a core paired with one of its
-//! variants, because that is the unit that gets built, run, synthesised and
-//! printed. `label` names one, and the name it produces is both the first
-//! column of every table and the key of every map.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -24,21 +17,16 @@ use super::events;
 
 pub struct Harness {
     pub root: PathBuf,
-    pub cfg: Config,
+    pub config: Config,
     pub options: Options,
 }
 
-/// Synthesis results by design. Absent means yosys was not asked, or answered
-/// with an error that has already been printed; either way the tables lose
-/// their area and frequency columns rather than the whole run.
 pub type Synths = BTreeMap<String, SynthResult>;
 
 pub fn label((core, variant): Design) -> String {
     format!("{}/{}", core.name, variant.name)
 }
 
-/// The two suites, which differ in where their programs come from and in what
-/// a run of them is worth reporting.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Suite {
     Tests,
@@ -60,29 +48,22 @@ impl fmt::Display for Suite {
     }
 }
 
-/// What a suite compiled down to for one variant, including what it did not.
 #[derive(Default)]
 pub struct Built {
     pub programs: Vec<(Program, PathBuf)>,
-    /// Programs this ISA cannot even assemble, kept so the table can say so.
     pub skipped: Vec<Program>,
-    /// Programs the core declares it cannot pass, with the reason it gives.
     pub cannot: Vec<(Program, String)>,
 }
-
-// ---------------------------------------------------------------------------
-// The machinery
-// ---------------------------------------------------------------------------
 
 impl Harness {
     pub fn load(options: Options) -> Result<Harness> {
         let root = toolchain::find_root()?;
         let cfg = Config::load(&root.join("cores.toml"))?;
-        Ok(Harness { root, cfg, options })
+        Ok(Harness { root, config: cfg, options })
     }
 
     pub fn designs(&self) -> Result<Vec<Design<'_>>> {
-        Ok(self.cfg.select(self.options.core.as_deref(), &self.options.variants)?)
+        Ok(self.config.select(self.options.core.as_deref(), &self.options.variants)?)
     }
 
     pub fn toolchain(&self) -> Result<Toolchain> {
@@ -93,10 +74,6 @@ impl Harness {
         SimBuilder { tc, root: self.root.clone(), trace, verbose: self.options.verbose }
     }
 
-    /// Every program of a suite, which for `tests` also means riscv-tests when
-    /// it has been fetched. Keeping them under one suite name is deliberate:
-    /// "run all tests" should be one command, and a core that passes ours and
-    /// fails the official ones has not passed.
     fn programs(&self, suite: Suite) -> Result<Vec<Program>> {
         let root = &self.root;
         let mut progs = sw::discover(root, suite.dir())?;
@@ -111,10 +88,6 @@ impl Harness {
         Ok(progs)
     }
 
-    /// Compile a suite for one ISA, keeping the programs it left out and why.
-    /// `wanted` is the list from the command line; empty means all, and
-    /// `cannot` is the core's own list of programs it declares it cannot pass --
-    /// empty when there is no core in the question, as in `cold build`.
     pub fn compile(
         &self,
         tc: &Toolchain,
@@ -123,8 +96,7 @@ impl Harness {
         suite: Suite,
         wanted: &[String],
     ) -> Result<Built> {
-        // `--opt O3` and `--opt -O3` are the same request; the builder writes
-        // the dash, and typing it twice should not produce `--O3`.
+        // `--opt O3` and `--opt -O3` are the same
         let opt = self.options.opt.trim_start_matches('-');
         let sw = SwBuilder::new(tc, &self.root, isa, opt, self.options.verbose);
         let mut built = Built::default();
@@ -144,8 +116,6 @@ impl Harness {
         Ok(built)
     }
 
-    /// Build a suite and a simulator for every selected design and hand them
-    /// to `each`, which reports whether that design was happy.
     fn for_each_design(
         &self,
         tc: &Toolchain,
@@ -175,9 +145,6 @@ impl Harness {
         Ok(ok)
     }
 
-    /// Synthesise every design at once. One yosys per design and one design per
-    /// thread: they share nothing, so the only limit is how many cores there
-    /// are and how many the person at the keyboard is willing to give up.
     pub fn synth_all(&self, tc: &Toolchain, designs: &[Design]) -> Result<Synths> {
         let Some(yosys) = &tc.yosys else {
             eprintln!("cold: yosys not found, so area, frequency and energy are omitted");
@@ -190,12 +157,17 @@ impl Harness {
                 .par_iter()
                 .filter_map(|&(core, variant)| {
                     let force = self.options.force;
-                    let synth =
-                        synth::synth(yosys, &self.root, &self.cfg, core, variant, force, self.v());
+                    let synth = synth::synth(
+                        yosys,
+                        &self.root,
+                        &self.config,
+                        core,
+                        variant,
+                        force,
+                        self.v(),
+                    );
                     match synth {
                         Ok(result) => Some((label((core, variant)), result)),
-                        // One design that will not map is a missing row, not a
-                        // failed sweep: the others still have something to say.
                         Err(e) => {
                             eprintln!("cold: {e}");
                             None
@@ -206,10 +178,8 @@ impl Harness {
         }))
     }
 
-    /// The memory model a run uses: cores.toml, then whatever the command line
-    /// overrode.
     pub fn run_options(&self) -> sim::RunOptions {
-        let mut o = sim::RunOptions::new(&self.cfg);
+        let mut o = sim::RunOptions::new(&self.config);
         o.imem_latency = self.options.imem_latency.unwrap_or(o.imem_latency);
         o.dmem_latency = self.options.dmem_latency.unwrap_or(o.dmem_latency);
         o.max_cycles = self.options.max_cycles.unwrap_or(o.max_cycles);
@@ -232,10 +202,6 @@ impl Harness {
     }
 }
 
-/// The testbench already knows whether the program passed, faulted, ran out of
-/// cycles or exited non-zero, so the harness repeats its word rather than
-/// deriving one from the exit status. `fail` carries the exit code, because the
-/// test programs exit with the number of the check that failed.
 fn verdict(rep: &sim::Report) -> String {
     match rep.status.as_str() {
         "pass" => "pass".into(),
@@ -244,30 +210,20 @@ fn verdict(rep: &sim::Report) -> String {
     }
 }
 
-/// The last few lines of a run that went wrong, which is where the testbench
-/// says what it was unhappy about.
 fn tail(run: &sim::RunResult) {
     if run.status == 0 {
         return;
     }
-    let last: Vec<&str> = run.stdout.lines().rev().take(3).collect();
+    let last: Vec<_> = run.stdout.lines().rev().take(3).collect();
     for line in last.into_iter().rev().chain(run.stderr.lines().take(3)) {
         eprintln!("      {line}");
     }
 }
 
-// ---------------------------------------------------------------------------
-// doctor, list, clean
-// ---------------------------------------------------------------------------
-
 impl Harness {
     pub fn doctor(&self) -> bool {
-        let found = doctor::examine(&self.root, &self.cfg);
+        let found = doctor::examine(&self.root, &self.config);
         for (group, checks) in [("tools", &found.tools), ("repository", &found.repository)] {
-            // The group names the column it heads; the state column needs no
-            // header, because `ok` and `BROKEN` say what they are. The repository
-            // checks find nothing -- they check that two things agree -- so that
-            // column is there only when something can fill it.
             let finds = checks.iter().any(|c| !c.found.is_empty());
             let mut headers = vec!["", group];
             if finds {
@@ -293,7 +249,7 @@ impl Harness {
     }
 
     pub fn list(&self) {
-        for core in &self.cfg.cores {
+        for core in &self.config.cores {
             println!("{}  {}", core.name, core.desc);
             let mut table =
                 Table::new(&["variant", "isa", "parameters", "description"]).left_align_all();
@@ -494,7 +450,7 @@ impl Harness {
                     );
                     let c = rep.measured();
                     counters.push((prog.name.clone(), c.clone()));
-                    let e = report::estimate(c, synth, &self.cfg.energy);
+                    let e = report::estimate(c, synth, &self.config.energy);
                     table.row(&[
                         prog.name.clone(),
                         if rep.has_roi { format!("{} (roi)", verdict(rep)) } else { verdict(rep) },
@@ -655,9 +611,6 @@ impl Harness {
         Ok(run.status == 0)
     }
 
-    /// Reading the disassembly is half of understanding why a variant took the
-    /// cycles it did, and finding the right objdump on a machine with four
-    /// LLVMs installed is exactly the sort of thing a harness should do for you.
     pub fn dis(&self, elf: &Path) -> Result<bool> {
         let tc = self.toolchain()?;
         let objdump =

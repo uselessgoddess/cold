@@ -1,11 +1,3 @@
-//! `cold compare`: the table this whole harness exists to print.
-//!
-//! Every variant runs the same benchmarks and the numbers are put side by side,
-//! each one as a ratio against the first variant named. The two "vs base"
-//! columns are there on purpose: the one next to cycles is what the simulation
-//! counted, the one next to est time is what the silicon would do, and they
-//! disagree exactly when a variant bought cycles with a longer critical path.
-
 use std::path::Path;
 
 use anyhow::{Result, bail};
@@ -18,12 +10,9 @@ use cold::synth::SynthResult;
 use super::events;
 use super::harness::{Harness, Suite, Synths, label};
 
-/// What one variant did on every benchmark it managed to run.
 struct Runs {
     design: String,
     estimates: Vec<(String, Estimate)>,
-    /// Beside the estimates rather than inside them: the estimate is what the
-    /// table prints, these are what `--events` explains it with.
     counters: Vec<(String, Counters)>,
 }
 
@@ -36,13 +25,10 @@ impl Runs {
         self.counters.iter().find(|(name, _)| name == program).map(|(_, c)| c)
     }
 
-    /// The one row of the summary table, over the benchmarks every variant ran.
     fn summarise(&self, common: &[String]) -> Summary {
         let over = |f: fn(&Estimate) -> Option<f64>| {
             geomean(common.iter().filter_map(|n| self.estimate(n)).filter_map(f))
         };
-        // Area and frequency belong to the design, not to a benchmark, so any
-        // one of the estimates carries the same pair.
         let first = self.estimates.first().map(|(_, e)| e);
         Summary {
             design: self.design.clone(),
@@ -66,8 +52,6 @@ struct Summary {
     freq_mhz: f64,
 }
 
-/// Geometric, because a benchmark that runs for a million cycles must not
-/// outvote one that runs for a thousand.
 fn geomean(values: impl Iterator<Item = f64>) -> f64 {
     let logs: Vec<f64> = values.filter(|v| *v > 0.0).map(f64::ln).collect();
     if logs.is_empty() {
@@ -76,23 +60,19 @@ fn geomean(values: impl Iterator<Item = f64>) -> f64 {
     (logs.iter().sum::<f64>() / logs.len() as f64).exp()
 }
 
-/// A number that is only meaningful when something produced it.
 fn or_dash(value: f64, show: impl Fn(f64) -> String) -> String {
     if value > 0.0 { show(value) } else { "-".into() }
 }
 
 impl Harness {
     pub fn compare(&self, named: &[String]) -> Result<bool> {
-        // `cold compare a b c` is the same request as `-V a,b,c`, and with
-        // neither the answer is every variant there is: a comparison of one
-        // variant with itself is not a comparison.
         let all = [String::from("all")];
         let variants = match (named, &self.options.variants[..]) {
             ([], []) => &all[..],
             ([], chosen) => chosen,
             (named, _) => named,
         };
-        let designs = self.cfg.select(self.options.core.as_deref(), variants)?;
+        let designs = self.config.select(self.options.core.as_deref(), variants)?;
         if designs.len() < 2 {
             bail!("compare wants at least two variants; try `cold compare base noforward`");
         }
@@ -108,9 +88,6 @@ impl Harness {
             runs.push(self.bench_all(&tc, design, &sim, synths.get(&label(design)))?);
         }
 
-        // A benchmark one variant could not run is left out of the comparison
-        // entirely rather than left as a hole: the summary is a mean, and a
-        // mean over different sets of programs compares nothing.
         let common: Vec<String> = runs[0]
             .estimates
             .iter()
@@ -121,7 +98,7 @@ impl Harness {
             bail!("the selected variants have no benchmark in common");
         }
 
-        let summaries: Vec<Summary> = runs.iter().map(|r| r.summarise(&common)).collect();
+        let summaries: Vec<_> = runs.iter().map(|r| r.summarise(&common)).collect();
         let base = &summaries[0];
         println!(
             "comparing {} on {} benchmark{}: {}",
@@ -146,7 +123,6 @@ impl Harness {
         ]);
         for (i, s) in summaries.iter().enumerate() {
             if i == 1 {
-                // Everything below the rule is measured against everything above.
                 table.rule();
             }
             table.row(&[
@@ -177,9 +153,7 @@ impl Harness {
         table.print();
 
         if self.options.events {
-            // Totals over the benchmarks every variant ran, which is the only
-            // set of numbers two variants can be compared on.
-            let totals: Vec<(String, Counters)> = runs
+            let totals: Vec<_> = runs
                 .iter()
                 .map(|r| {
                     let mut sum = Counters::default();
@@ -198,9 +172,6 @@ impl Harness {
         Ok(true)
     }
 
-    /// Every benchmark on one variant. A program that would not run is reported
-    /// and dropped, because a table is a worse place to find out than a line of
-    /// stderr is.
     fn bench_all(
         &self,
         tc: &Toolchain,
@@ -223,7 +194,7 @@ impl Harness {
             match &run.report {
                 Some(rep) if run.status == 0 => {
                     let counters = rep.measured();
-                    let estimate = report::estimate(counters, synth, &self.cfg.energy);
+                    let estimate = report::estimate(counters, synth, &self.config.energy);
                     runs.estimates.push((name.clone(), estimate));
                     runs.counters.push((name.clone(), counters.clone()));
                 }

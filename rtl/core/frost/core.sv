@@ -6,13 +6,6 @@
 //   MEM  data bus response and trap resolution (the commit point)
 //   WB   register write-back and retirement
 //
-// Traps resolve in MEM rather than in WB on purpose: a store request leaves EX
-// one cycle before the data reaches memory, so making MEM the commit point is
-// what keeps exceptions precise without a store buffer.
-//
-// Every parameter below is a real experiment. Flip one, re-run `cold compare`
-// and watch cycles, IPC, area and the estimated frequency move against each
-// other.
 `include "cold_defs.svh"
 
 module frost_core #(
@@ -28,15 +21,14 @@ module frost_core #(
     input  logic        clk,
     input  logic        rst_n,
 
-    // instruction bus (request/response, in order; `req_ready` must not depend
-    // combinationally on `req_valid`)
+    // instruction bus 
     output logic        imem_req_valid,
     input  logic        imem_req_ready,
     output logic [31:0] imem_req_addr,
     input  logic        imem_rsp_valid,
     input  logic [31:0] imem_rsp_data,
 
-    // data bus, same contract
+    // data bus
     output logic        dmem_req_valid,
     input  logic        dmem_req_ready,
     output logic [31:0] dmem_req_addr,
@@ -46,14 +38,13 @@ module frost_core #(
     input  logic        dmem_rsp_valid,
     input  logic [31:0] dmem_rsp_data,
 
-    // simulation probe (left dangling during synthesis)
+    // simulation probe
     output logic        probe_retire_valid,
     output logic [31:0] probe_retire_pc,
     output logic [31:0] probe_retire_insn,
     output logic [31:0] probe_events
 );
 
-  // probe flags travelling down the pipe with each instruction
   localparam int PF_BRANCH  = 0;
   localparam int PF_TAKEN   = 1;
   localparam int PF_MISPRED = 2;
@@ -66,9 +57,6 @@ module frost_core #(
   localparam int PF_CSR     = 9;
   localparam int PF_N       = 10;
 
-  // ==========================================================================
-  // declarations
-  // ==========================================================================
   // --- IF
   logic        if_valid, if_ready, if_pred_taken;
   logic [31:0] if_pc, if_insn, if_pred_target;
@@ -273,9 +261,7 @@ module frost_core #(
     hazard = if_valid && ((FORWARDING != 0) ? load_use : (raw_rs1 || raw_rs2));
   end
 
-  // CSR instructions are serialising: they wait until the pipe ahead of them is
-  // empty, which lets the CSR file be read and written in a single EX cycle and
-  // keeps mcycle/minstret exact.
+  // CSR instructions are serialising
   assign csr_wait = if_valid && d_is_csr && (ex_valid || me_valid || wb_valid);
 
   assign id_stall = ex_stall || hazard || csr_wait;
@@ -328,7 +314,7 @@ module frost_core #(
           .clk   (clk),
           .rst_n (rst_n),
           .start (md_start),
-          .flush (ex_fire),   // release the unit as the instruction leaves EX
+          .flush (ex_fire),
           .op    (ex_md_op),
           .a     (fwd_a),
           .b     (fwd_b),
@@ -422,9 +408,7 @@ module frost_core #(
     end
   end
 
-  // ---- data bus request, issued as the instruction leaves EX. `trap_commit`
-  // gates it so a younger store can never overtake an older trapping
-  // instruction sitting in MEM.
+  //  younger store can never overtake an older trapping instruction 
   assign mem_issue = ex_valid && (ex_is_load || ex_is_store) && !ex_exc_any &&
                      !mem_stall && !trap_commit && !mret_commit;
 
@@ -570,11 +554,7 @@ module frost_core #(
     end else if (kill_ex) begin
       ex_valid <= 1'b0;
     end else begin
-      // Sticky forwarding. A forwarded value is only on the bus for as long as
-      // its producer sits in MEM or WB; an instruction that stalls in EX for
-      // longer than that (a multi-cycle divide, a slow memory) would watch its
-      // operands revert to the stale values the register file handed out in ID.
-      // Writing the resolved values back into the ID/EX register keeps them.
+      // sticky forwarding
       ex_rs1_data <= fwd_a;
       ex_rs2_data <= fwd_b;
     end
@@ -652,7 +632,7 @@ module frost_core #(
     probe_events[COLD_EV_DMEM_REQ]     = dmem_req_valid && dmem_req_ready;
   end
 
-  // decoder outputs that need no logic here (fence is a nop for this core)
+  // fence is a nop for this core
   logic unused;
   assign unused = &{1'b0, d_is_fence, ex_md_op};
 

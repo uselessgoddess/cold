@@ -1,14 +1,9 @@
-// branch.S -- conditional branches, jal and jalr.
-//
-// Every branch is tested in both directions, and both forwards and backwards,
-// because a branch predictor and a fetch redirect are easy to get right in one
-// direction only.
 #include "check.h"
 
     .text
     .globl main
 main:
-    mv      s0, ra              // this test calls, so keep the return address
+    mv      s0, ra              // keep ret addr
 
     // ---- not taken, forwards
     TEST(1)
@@ -37,7 +32,7 @@ main:
     j       .Lbad
 1:
 
-    // ---- signed and unsigned really do differ
+    // ---- 
     TEST(3)
     li      t0, -1
     li      t1, 1
@@ -47,7 +42,7 @@ main:
     j       .Lbad
 1:
 
-    // ---- a backwards loop: 100 iterations, mostly taken
+    // ---- 
     TEST(4)
     li      t0, 100
     li      t2, 0
@@ -56,7 +51,7 @@ main:
     bnez    t0, 1b
     CHECK_EQ(t2, 300)
 
-    // ---- an alternating pattern, which a one-bit predictor gets wrong twice
+    // ---- one-bit predictor gets wrong twice
     TEST(5)
     li      t0, 40
     li      t2, 0
@@ -67,7 +62,7 @@ main:
     bnez    t0, 1b
     CHECK_EQ(t2, 20)
 
-    // ---- jal writes the return address and jumps
+    // ---- jal writes ret addr and jumps
     TEST(6)
     jal     t0, .Ltarget
 .Lafter_jal:
@@ -79,21 +74,21 @@ main:
     FAIL
 1:
 
-    // ---- jalr, including the mandatory clearing of bit 0
+    // ---- jalr: clearing of bit 0
     TEST(7)
     la      t1, .Ljr_target
-    ori     t1, t1, 1           // a stray low bit must be ignored
+    ori     t1, t1, 1           // low bit must be ignored
     jalr    t0, 0(t1)
     j       .Lbad
 .Ljr_target:
 
-    TEST(8)                     // jalr with x0 as the link register
+    TEST(8)
     la      t1, 1f
     jalr    zero, 0(t1)
     j       .Lbad
 1:
 
-    // ---- a real call, deep enough to exercise the return-address path
+    // ---- real call
     TEST(9)
     li      a0, 10
     call    .Lfact

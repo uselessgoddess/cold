@@ -1,5 +1,3 @@
-// frost_alu -- the boring 32-bit ALU. Swap this module out first when you want
-// to play with adder/shifter structures: it is the classic critical path.
 `include "cold_defs.svh"
 
 module frost_alu (

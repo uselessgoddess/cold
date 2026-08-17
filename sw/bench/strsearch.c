@@ -1,9 +1,3 @@
-// strsearch -- naive substring search over a four-letter alphabet.
-//
-// A small alphabet means partial matches happen constantly, so the inner loop
-// is entered often and left after an unpredictable number of steps. Byte loads
-// throughout, and the outer loop restarts the inner one from a fresh offset,
-// which is the pattern a fetch pipeline with few credits handles worst.
 #include "bench.h"
 
 #define TEXT_LEN    8192
@@ -33,7 +27,6 @@ int main(void) {
   uint32_t sum = 0, total = 0;
   cold_roi_begin();
   for (uint32_t n = 0; n < NEEDLES; n++) {
-    // the needles come out of the same alphabet, so most of them really occur
     for (uint32_t i = 0; i < NEEDLE_LEN; i++) needle[i] = (char)('a' + (bench_rand(&s) >> 30));
     uint32_t found = count_matches(text, TEXT_LEN, needle, NEEDLE_LEN);
     total += found;
@@ -41,8 +34,6 @@ int main(void) {
   }
   cold_roi_end();
 
-  // a four-letter alphabet and a six-letter needle: about 8192/4096 = 2 hits
-  // each, so a run that finds none means the search is broken, not lucky
   COLD_CHECK(total > 0);
 
   return bench_result("strsearch", sum, 0x3EBF7DC1u);

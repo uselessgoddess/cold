@@ -1,12 +1,8 @@
-// cold.h -- the whole runtime a program on a cold core gets.
-//
-// There is no operating system and no libc: printing, stopping and marking the
-// region of interest are three stores to the simulator's MMIO device.
 #pragma once
 
 #include <stdarg.h>
-#include <stdint.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "mmio.h"
 
@@ -23,12 +19,9 @@ __attribute__((noreturn)) static inline void cold_exit(int code) {
   __builtin_unreachable();
 }
 
-// Everything between these two calls is reported separately, so a benchmark can
-// exclude its own setup and printing from the numbers being compared.
 static inline void cold_roi_begin(void) { cold_mmio_write(COLD_MMIO_ROI, 1); }
 static inline void cold_roi_end(void) { cold_mmio_write(COLD_MMIO_ROI, 0); }
 
-// The core's own counters; these are what a real chip would give you.
 static inline uint32_t cold_cycles(void) {
   uint32_t v;
   __asm__ volatile("csrr %0, cycle" : "=r"(v));
@@ -47,17 +40,12 @@ void cold_put_udec(uint32_t v);
 void cold_put_hex(uint32_t v);
 void cold_report(const char *name, uint32_t cycles, uint32_t instret);
 
-// %d %i %u %x %c %s %% with an optional width and zero pad, and nothing else.
-// Programs written for this repository should prefer the calls above; this is
-// here for the benchmarks that arrived from elsewhere already printing.
 int cold_printf(const char *fmt, ...);
 int cold_vprintf(const char *fmt, va_list ap);
 
-// Called from the trap vector. Prints the cause and stops with exit code 70.
+// called from the trap vector
 __attribute__((noreturn)) void cold_trap(uint32_t cause, uint32_t epc, uint32_t tval);
 
-// A failed check stops the program with a non-zero exit code, which is all the
-// harness needs to call the test a failure.
 #define COLD_CHECK(cond)                                                       \
   do {                                                                         \
     if (!(cond)) {                                                             \
